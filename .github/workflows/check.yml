@@ -3,8 +3,11 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
 jobs:
   libraries:
+    name: Every guard library and the receipt checker
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -12,8 +15,37 @@ jobs:
         with: { go-version: '1.26' }
       - uses: actions/setup-node@v4
         with: { node-version: '22' }
-      - run: (cd cli && go test ./...) && (cd guard-go && go test ./...)
-      - run: cd guard-node && node --test test/guard.test.mjs
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.13' }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '8.0.x' }
+      - name: Go
+        run: (cd cli && go vet ./... && go test ./...) && (cd guard-go && go vet ./... && go test ./...)
+      - name: Node.js
+        run: cd guard-node && node --test test/guard.test.mjs
+      - name: Python
+        run: pip install --quiet pytest && cd guard-python && PYTHONPATH=. pytest -q
+      - name: Ruby
+        run: ruby guard-ruby/doorgoose_guard_test.rb
+      - name: PHP
+        run: php guard-php/tests/guard_test.php
+      - name: Java
+        run: cd guard-java && mvn -q -B install
+      - name: Rust
+        run: cd guard-rust && cargo test
+      - name: .NET
+        run: dotnet run --project guard-dotnet/tests/Doorgoose.Guard.Tests.csproj
+  install:
+    name: The install script and the Kubernetes chart
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: shellcheck -S warning scripts/install-doorgoose.sh
+      - run: bash scripts/install-doorgoose.sh --install-dir "$RUNNER_TEMP/bin" && "$RUNNER_TEMP/bin/doorgoose" version
+      - run: helm lint charts/doorgoose-k8s-agent && helm template check charts/doorgoose-k8s-agent > /dev/null
   pull-request-check:
     runs-on: ubuntu-latest
     steps:
