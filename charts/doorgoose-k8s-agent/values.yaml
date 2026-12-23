@@ -1,7 +1,7 @@
 # Default values for doorgoose-k8s-agent (stateless, zero-DaemonSet, zero-secrets RBAC, <80 MiB RAM)
 image:
   repository: ghcr.io/doorgoose/k8s-agent
-  tag: "0.9.0"
+  tag: "0.9.1"
   pullPolicy: IfNotPresent
 
 replicaCount: 1

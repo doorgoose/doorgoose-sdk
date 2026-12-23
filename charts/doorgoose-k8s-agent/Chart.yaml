@@ -2,5 +2,5 @@ apiVersion: v2
 name: doorgoose-k8s-agent
 description: Read-only Doorgoose Kubernetes workload & container digest agent (zero secrets RBAC, <80 MiB RAM)
 type: application
-version: 0.9.0
-appVersion: "0.9.0"
+version: 0.9.1
+appVersion: "0.9.1"
