@@ -1,0 +1,23 @@
+name: Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  libraries:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.26' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: (cd cli && go test ./...) && (cd guard-go && go test ./...)
+      - run: cd guard-node && node --test test/guard.test.mjs
+  pull-request-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./actions/pr-gate
+        with:
+          fail-on-severity: none
