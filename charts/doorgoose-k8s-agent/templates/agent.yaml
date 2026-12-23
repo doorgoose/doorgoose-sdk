@@ -1,0 +1,114 @@
+{{- if .Values.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.serviceAccount.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: doorgoose-k8s-agent
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Name }}-readonly
+  labels:
+    app.kubernetes.io/name: doorgoose-k8s-agent
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+rules:
+  # Strictly read-only pod digests, RBAC bindings, and admission webhooks. ZERO secrets or pods/exec access.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterrolebindings", "rolebindings"]
+    verbs: ["get", "list"]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["mutatingwebhookconfigurations", "validatingwebhookconfigurations"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Name }}-readonly
+  labels:
+    app.kubernetes.io/name: doorgoose-k8s-agent
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Name }}-readonly
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: doorgoose-k8s-agent
+    app.kubernetes.io/name: doorgoose-k8s-agent
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: doorgoose-k8s-agent
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app: doorgoose-k8s-agent
+        app.kubernetes.io/name: doorgoose-k8s-agent
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: DOORGOOSE_API_URL
+              value: {{ .Values.doorgoose.apiUrl | quote }}
+            - name: DOORGOOSE_WORKSPACE_ID
+              value: {{ .Values.doorgoose.workspaceId | quote }}
+            - name: DOORGOOSE_CLUSTER_NAME
+              value: {{ .Values.doorgoose.clusterName | quote }}
+            {{- if .Values.doorgoose.clusterId }}
+            - name: DOORGOOSE_CLUSTER_ID
+              value: {{ .Values.doorgoose.clusterId | quote }}
+            {{- end }}
+            - name: DOORGOOSE_POLL_INTERVAL
+              value: {{ .Values.doorgoose.pollInterval | quote }}
+            {{- if .Values.doorgoose.existingSecret }}
+            - name: DOORGOOSE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.doorgoose.existingSecret }}
+                  key: {{ .Values.doorgoose.secretKey }}
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: {{ .Values.resources.requests.cpu }}
+              memory: {{ .Values.resources.requests.memory }}
+            limits:
+              cpu: {{ .Values.resources.limits.cpu }}
+              memory: {{ .Values.resources.limits.memory }}

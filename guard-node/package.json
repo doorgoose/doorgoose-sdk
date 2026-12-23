@@ -1,0 +1,47 @@
+{
+  "name": "@doorgoose/guard",
+  "version": "0.9.0",
+  "description": "Fail-open in-app RASP & AI/MCP runtime firewall SDK for Node.js (Apache-2.0)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/guard.test.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/doorgoose/doorgoose-sdk.git",
+    "directory": "guard-node"
+  },
+  "homepage": "https://doorgoose.com",
+  "keywords": [
+    "doorgoose",
+    "rasp",
+    "appsec",
+    "security",
+    "ai-firewall",
+    "mcp",
+    "ssrf",
+    "sqli"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

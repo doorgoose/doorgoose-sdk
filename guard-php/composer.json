@@ -1,0 +1,14 @@
+{
+  "name": "doorgoose/guard",
+  "description": "Apache-2.0 sub-millisecond in-app RASP and AI/MCP Runtime Firewall SDK for PHP 8.1+ (PSR-15, Laravel, Symfony).",
+  "type": "library",
+  "license": "Apache-2.0",
+  "require": {
+    "php": ">=8.1"
+  },
+  "autoload": {
+    "psr-4": {
+      "Doorgoose\\Guard\\": "src/"
+    }
+  }
+}

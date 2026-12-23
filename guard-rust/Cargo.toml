@@ -1,0 +1,10 @@
+[package]
+name = "doorgoose-guard-core"
+version = "0.5.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Doorgoose Mother Goose Guard native Rust core with C-ABI FFI exports for .NET, Ruby, PHP, and native runtimes"
+
+[lib]
+name = "doorgoose_guard_core"
+crate-type = ["rlib", "cdylib", "staticlib"]

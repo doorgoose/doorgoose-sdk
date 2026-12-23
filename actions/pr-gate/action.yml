@@ -1,0 +1,99 @@
+name: 'Doorgoose PR Security Gate'
+description: 'Runs differential SAST, SCA, Secrets & IaC scanning via Doorgoose CLI, uploads SARIF 2.1.0, and enforces PR gate policies.'
+author: 'Doorgoose'
+branding:
+  icon: 'shield'
+  color: 'green'
+
+inputs:
+  api-key:
+    description: 'Workspace-scoped Doorgoose API key (dg_api_*) for uploading SARIF & posting PR gates'
+    required: false
+  workspace:
+    description: 'Doorgoose workspace slug (e.g. acme-prod)'
+    required: false
+  api-url:
+    description: 'Doorgoose API base URL'
+    required: false
+    default: 'https://app.doorgoose.com'
+  fail-on-severity:
+    description: 'Minimum severity to fail the PR gate (critical, high, medium, none)'
+    required: false
+    default: 'high'
+  no-code-upload:
+    description: 'Strict zero-source-code mode (only SARIF metadata uploaded)'
+    required: false
+    default: 'true'
+  version:
+    description: 'Pinned Doorgoose CLI release tag to install when doorgoose is not on PATH'
+    required: false
+    default: 'v0.9.0'
+  installer-url:
+    description: 'URL to install-doorgoose.sh used to install & SHA-256 verify the doorgoose CLI'
+    required: false
+    default: 'https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.0/install-doorgoose.sh'
+
+outputs:
+  sarif-file:
+    description: 'Path to generated SARIF 2.1.0 report'
+    value: ${{ steps.scan.outputs.sarif-file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run Doorgoose Differential Scan
+      id: scan
+      shell: bash
+      env:
+        DOORGOOSE_API_KEY: ${{ inputs.api-key }}
+        DOORGOOSE_WORKSPACE: ${{ inputs.workspace }}
+        DOORGOOSE_API_URL: ${{ inputs.api-url }}
+        DOORGOOSE_FAIL_SEVERITY: ${{ inputs.fail-on-severity }}
+        DOORGOOSE_NO_CODE_UPLOAD: ${{ inputs.no-code-upload }}
+        DOORGOOSE_VERSION: ${{ inputs.version }}
+        DOORGOOSE_INSTALLER_URL: ${{ inputs.installer-url }}
+      run: |
+        set -euo pipefail
+        SARIF_OUT="${RUNNER_TEMP:-/tmp}/doorgoose-results.sarif"
+        echo "sarif-file=${SARIF_OUT}" >> "$GITHUB_OUTPUT"
+
+        if ! command -v doorgoose >/dev/null 2>&1; then
+          INSTALL_BIN_DIR="${RUNNER_TEMP:-/tmp}/doorgoose-bin"
+          mkdir -p "${INSTALL_BIN_DIR}"
+          echo "Installing doorgoose CLI ${DOORGOOSE_VERSION} via verified installer..."
+          if ! curl -fsSL "${DOORGOOSE_INSTALLER_URL}" | bash -s -- --version "${DOORGOOSE_VERSION}" --install-dir "${INSTALL_BIN_DIR}"; then
+            echo "::error::Failed to install doorgoose CLI (${DOORGOOSE_VERSION}); failing closed." >&2
+            exit 1
+          fi
+          export PATH="${INSTALL_BIN_DIR}:${PATH}"
+        fi
+
+        if ! command -v doorgoose >/dev/null 2>&1; then
+          echo "::error::doorgoose CLI not found on PATH after installation; failing closed." >&2
+          exit 1
+        fi
+
+        SCAN_ARGS=(scan . --format sarif --output "${SARIF_OUT}" --fail-on "${DOORGOOSE_FAIL_SEVERITY}")
+        if [ "${DOORGOOSE_NO_CODE_UPLOAD}" = "true" ]; then
+          SCAN_ARGS+=(--no-code-upload)
+        fi
+
+        set +e
+        doorgoose "${SCAN_ARGS[@]}"
+        SCAN_EXIT=$?
+        set -e
+
+        if [ ! -s "${SARIF_OUT}" ]; then
+          echo "::error::doorgoose scan did not produce a SARIF report at ${SARIF_OUT}; failing closed." >&2
+          exit "${SCAN_EXIT:-1}"
+        fi
+
+        if [ -n "${DOORGOOSE_API_KEY}" ] && [ -n "${DOORGOOSE_WORKSPACE}" ]; then
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${DOORGOOSE_API_KEY}" \
+            -H "Content-Type: application/json" \
+            --data-binary @"${SARIF_OUT}" \
+            "${DOORGOOSE_API_URL%/}/api/v1/workspaces/${DOORGOOSE_WORKSPACE}/scans/ingest" >/dev/null
+        fi
+
+        exit "${SCAN_EXIT}"
