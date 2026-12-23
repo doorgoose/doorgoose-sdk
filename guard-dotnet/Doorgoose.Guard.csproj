@@ -4,7 +4,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageId>Doorgoose.Guard</PackageId>
-    <Version>0.9.1</Version>
+    <Version>0.9.2</Version>
     <Authors>Doorgoose</Authors>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <Description>Apache-2.0 sub-millisecond in-app RASP and AI/MCP Runtime Firewall SDK for .NET / ASP.NET Core.</Description>

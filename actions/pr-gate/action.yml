@@ -27,11 +27,11 @@ inputs:
   version:
     description: 'Pinned Doorgoose CLI release tag to install when doorgoose is not on PATH'
     required: false
-    default: 'v0.9.1'
+    default: 'v0.9.2'
   installer-url:
     description: 'URL to install-doorgoose.sh used to install & SHA-256 verify the doorgoose CLI'
     required: false
-    default: 'https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.1/install-doorgoose.sh'
+    default: 'https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.2/install-doorgoose.sh'
 
 outputs:
   sarif-file:
@@ -79,7 +79,7 @@ runs:
         DOORGOOSE_TOOLS_DIR: ${{ runner.temp }}/doorgoose-tools
       run: |
         if ! doorgoose setup; then
-          echo "::error::Could not get the scanners. This check needs doorgoose 0.9.1 or newer." >&2
+          echo "::error::Could not get the scanners. This check needs doorgoose 0.9.2 or newer." >&2
           exit 1
         fi
 
@@ -90,10 +90,24 @@ runs:
         path: ${{ runner.temp }}/doorgoose-tools
         key: doorgoose-tools-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
 
+    # An existing dependency problem must not fail an unrelated pull request, so the scan compares
+    # dependencies with the commit the pull request will be merged into.
+    - name: Get the base commit to compare with
+      if: github.event.pull_request.base.sha != ''
+      shell: bash
+      env:
+        DOORGOOSE_BASE: ${{ github.event.pull_request.base.sha }}
+      run: |
+        if ! git cat-file -e "${DOORGOOSE_BASE}^{commit}" 2>/dev/null; then
+          git fetch --no-tags --depth=1 origin "${DOORGOOSE_BASE}" ||
+            echo "::warning::Could not fetch the base commit, so existing dependency problems count too."
+        fi
+
     - name: Run Doorgoose Differential Scan
       id: scan
       shell: bash
       env:
+        DOORGOOSE_BASE: ${{ github.event.pull_request.base.sha }}
         DOORGOOSE_API_KEY: ${{ inputs.api-key }}
         DOORGOOSE_WORKSPACE: ${{ inputs.workspace }}
         DOORGOOSE_API_URL: ${{ inputs.api-url }}

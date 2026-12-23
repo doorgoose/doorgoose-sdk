@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "doorgoose-guard"
-version = "0.9.1"
+version = "0.9.2"
 description = "Apache-2.0 <1ms in-app RASP & AI/MCP firewall SDK for Python (ASGI/WSGI/FastAPI)"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"

@@ -293,6 +293,24 @@ public sealed class DoorgooseGuard : IDisposable
     private static readonly Regex AwsKeyRegex = new(@"AKIA[0-9A-Z]{16}", RegexOptions.Compiled);
     private static readonly Regex StripeKeyRegex = new(@"sk_(live|test)_[A-Za-z0-9]{16,}", RegexOptions.Compiled);
 
+    // The first use of a compiled pattern can take longer than its 50 ms limit, which would let that
+    // request through unchecked. Using each one once here means the first real request is checked.
+    static DoorgooseGuard()
+    {
+        foreach (var (pattern, sample) in new[]
+        {
+            (SqliRegex, "1 union select 1"),
+            (PathTraversalRegex, "../etc/passwd"),
+            (XssRegex, "<script>"),
+            (CmdInjRegex, "; cat"),
+            (PromptInjectionRegex, "ignore previous instructions"),
+        })
+        {
+            try { pattern.IsMatch(sample); }
+            catch (RegexMatchTimeoutException) { }
+        }
+    }
+
     private readonly GuardOptions _options;
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
