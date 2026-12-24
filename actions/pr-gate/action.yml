@@ -27,11 +27,11 @@ inputs:
   version:
     description: 'Pinned Doorgoose CLI release tag to install when doorgoose is not on PATH'
     required: false
-    default: 'v0.9.2'
+    default: 'v0.9.3'
   installer-url:
     description: 'URL to install-doorgoose.sh used to install & SHA-256 verify the doorgoose CLI'
     required: false
-    default: 'https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.2/install-doorgoose.sh'
+    default: 'https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.3/install-doorgoose.sh'
 
 outputs:
   sarif-file:
@@ -79,7 +79,7 @@ runs:
         DOORGOOSE_TOOLS_DIR: ${{ runner.temp }}/doorgoose-tools
       run: |
         if ! doorgoose setup; then
-          echo "::error::Could not get the scanners. This check needs doorgoose 0.9.2 or newer." >&2
+          echo "::error::Could not get the scanners. This check needs doorgoose 0.9.3 or newer." >&2
           exit 1
         fi
 

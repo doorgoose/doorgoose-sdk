@@ -4,7 +4,7 @@
 # Never collects secrets, env vars, or source code.
 set -euo pipefail
 
-VERSION="${DOORGOOSE_VERSION:-v0.9.2}"
+VERSION="${DOORGOOSE_VERSION:-v0.9.3}"
 REPO="${DOORGOOSE_RELEASE_REPO:-${DOORGOOSE_SDK_REPO:-doorgoose/doorgoose-sdk}}"
 API_URL="${DOORGOOSE_API_URL:-https://app.doorgoose.com}"
 WORKSPACE="${DOORGOOSE_WORKSPACE:-}"
@@ -26,7 +26,7 @@ Usage: install-doorgoose.sh [options]
   --mode <auto|server|workstation>  Host discovery mode (default: auto)
   --host-label <name>      Optional host display name override
   --systemd                Install low-impact 5-minute systemd timer on Linux
-  --version <tag>          Release tag (default: v0.9.2)
+  --version <tag>          Release tag (default: v0.9.3)
   --uninstall              Stop systemd timer and remove installed binary/config
 EOF
 }
@@ -40,7 +40,7 @@ while [[ $# -gt 0 ]]; do
     --install-dir) INSTALL_DIR="${2:-}"; shift 2 ;;
     --mode) MODE="${2:-auto}"; shift 2 ;;
     --host-label) HOST_LABEL="${2:-}"; shift 2 ;;
-    --version) VERSION="${2:-v0.9.2}"; shift 2 ;;
+    --version) VERSION="${2:-v0.9.3}"; shift 2 ;;
     --systemd) SETUP_SYSTEMD="true"; shift ;;
     --uninstall) UNINSTALL="true"; shift ;;
     -h|--help) usage; exit 0 ;;
