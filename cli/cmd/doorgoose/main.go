@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const cliVersion = "0.9.5-apache-2.0"
+const cliVersion = "0.9.6-apache-2.0"
 
 type receiptSnapshot struct {
 	Seq           int64     `json:"seq"`
