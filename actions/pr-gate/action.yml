@@ -27,11 +27,11 @@ inputs:
   version:
     description: 'Pinned Doorgoose CLI release tag to install when doorgoose is not on PATH'
     required: false
-    default: 'v0.9.6'
+    default: 'v0.9.7'
   installer-url:
     description: 'URL to install-doorgoose.sh used to install & SHA-256 verify the doorgoose CLI'
     required: false
-    default: 'https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.6/install-doorgoose.sh'
+    default: 'https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.7/install-doorgoose.sh'
 
 outputs:
   sarif-file:
