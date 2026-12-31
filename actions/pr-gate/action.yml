@@ -3,7 +3,7 @@ description: 'Runs differential SAST, SCA, Secrets & IaC scanning via Doorgoose 
 author: 'Doorgoose'
 branding:
   icon: 'shield'
-  color: 'green'
+  color: 'blue'
 
 inputs:
   api-key:
@@ -27,11 +27,11 @@ inputs:
   version:
     description: 'Pinned Doorgoose CLI release tag to install when doorgoose is not on PATH'
     required: false
-    default: 'v0.9.3'
+    default: 'v0.9.4'
   installer-url:
     description: 'URL to install-doorgoose.sh used to install & SHA-256 verify the doorgoose CLI'
     required: false
-    default: 'https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.3/install-doorgoose.sh'
+    default: 'https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.4/install-doorgoose.sh'
 
 outputs:
   sarif-file:

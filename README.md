@@ -8,11 +8,13 @@ Everything you install to use [Doorgoose](https://doorgoose.com), under the Apac
 brew install doorgoose/tap/doorgoose
 ```
 
-On Linux or a server, use the install script. It checks the download against its published checksum first.
+On Linux or a server, use the install script. It checks the release signature and the checksum first, and needs openssl.
 
 ```bash
-curl -fsSL https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.3/install-doorgoose.sh | bash
+curl -fsSL https://app.doorgoose.com/install.sh | bash
 ```
+
+To update a server from 0.9.3, run the same line again with `sudo bash` in place of `bash`. The update needs openssl.
 
 Then get the scanners once, and check a folder.
 
@@ -30,7 +32,7 @@ The [opengrep rules](https://github.com/opengrep/opengrep-rules) have their own 
 ## Pull request check
 
 ```yaml
-- uses: doorgoose/doorgoose-sdk/actions/pr-gate@v0.9.3
+- uses: doorgoose/doorgoose-sdk/actions/pr-gate@v0.9.4
   with:
     api-key: ${{ secrets.DOORGOOSE_API_KEY }}
     workspace: your-workspace
@@ -42,21 +44,21 @@ These sit inside your app and block known attacks. If Doorgoose can't be reached
 
 | Folder | For | Install |
 |---|---|---|
-| `guard-node/` | Node.js 20+ and Cloudflare Workers | `npm install https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.3/doorgoose-guard-0.9.3.tgz` |
-| `guard-go/` | Go 1.22+ | `go get github.com/doorgoose/doorgoose-sdk/guard-go@v0.9.3` |
-| `guard-python/` | Python 3.10+ | `pip install "git+https://github.com/doorgoose/doorgoose-sdk.git@v0.9.3#subdirectory=guard-python"` |
-| `guard-ruby/` | Ruby 3.0+ | `curl -fsSL https://raw.githubusercontent.com/doorgoose/doorgoose-sdk/v0.9.3/guard-ruby/doorgoose_guard.rb -o lib/doorgoose_guard.rb` |
+| `guard-node/` | Node.js 20+ and Cloudflare Workers | `npm install https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.4/doorgoose-guard-0.9.4.tgz` |
+| `guard-go/` | Go 1.22+ | `go get github.com/doorgoose/doorgoose-sdk/guard-go@v0.9.4` |
+| `guard-python/` | Python 3.10+ | `pip install "git+https://github.com/doorgoose/doorgoose-sdk.git@v0.9.4#subdirectory=guard-python"` |
+| `guard-ruby/` | Ruby 3.0+ | `curl -fsSL https://raw.githubusercontent.com/doorgoose/doorgoose-sdk/v0.9.4/guard-ruby/doorgoose_guard.rb -o lib/doorgoose_guard.rb` |
 | `guard-java/` | Java 17+ | Clone this repository, then run `mvn install` in `guard-java` |
 | `guard-dotnet/` | .NET 8 | Clone this repository, then add a reference to `guard-dotnet/Doorgoose.Guard.csproj` |
 | `guard-php/` | PHP 8.1+ | Clone this repository, then add `guard-php` as a Composer path repository |
-| `guard-rust/` | Rust 2021 | `doorgoose-guard-core = { git = "https://github.com/doorgoose/doorgoose-sdk.git", tag = "v0.9.3" }` |
+| `guard-rust/` | Rust 2021 | `doorgoose-guard-core = { git = "https://github.com/doorgoose/doorgoose-sdk.git", tag = "v0.9.4" }` |
 
 ## Checking a Doorgoose receipt
 
 `cli/` is a small tool that checks a signed Doorgoose evidence file without going online.
 
 ```bash
-go install github.com/doorgoose/doorgoose-sdk/cli/cmd/doorgoose@v0.9.3
+go install github.com/doorgoose/doorgoose-sdk/cli/cmd/doorgoose@v0.9.4
 doorgoose verify-receipt evidence.json
 ```
 

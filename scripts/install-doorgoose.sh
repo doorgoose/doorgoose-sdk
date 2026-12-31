@@ -1,17 +1,36 @@
 #!/usr/bin/env bash
 # Doorgoose CLI & Read-Only Linux VM / Workstation Agent Installer (Apache-2.0)
-# Verifies SHA-256 checksums against SHA256SUMS.txt before extracting/installing.
+# Checks the signature of SHA256SUMS.txt, then the version and the checksum, before installing.
+# Run the same command again to update.
 # Never collects secrets, env vars, or source code.
+
+# Everything is inside main, so a download that is cut short runs nothing.
+main() {
 set -euo pipefail
 
-VERSION="${DOORGOOSE_VERSION:-v0.9.3}"
+# The keys that may sign a release. A second block can be added here to replace a key later.
+# Must equal scripts/release-key.pub.
+RELEASE_KEYS="$(cat << 'KEYS'
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEABCl2bzREeYa4Xi/8pgrJgVdCNKF
+aj3ixpXmBgfZircPcpwikBqqLQEaKOoXTAq49JUg+HNdAGgc6n7OzsXv8w==
+-----END PUBLIC KEY-----
+KEYS
+)"
+RELEASE_HOST="https://github.com"
+ENV_FILE="/etc/doorgoose/agent.env"
+STATE_DIR="/var/lib/doorgoose"
+SERVICE_FILE="/etc/systemd/system/doorgoose-agent.service"
+
+# Empty means the newest release.
+VERSION="${DOORGOOSE_VERSION:-}"
 REPO="${DOORGOOSE_RELEASE_REPO:-${DOORGOOSE_SDK_REPO:-doorgoose/doorgoose-sdk}}"
-API_URL="${DOORGOOSE_API_URL:-https://app.doorgoose.com}"
+API_URL="${DOORGOOSE_API_URL:-}"
 WORKSPACE="${DOORGOOSE_WORKSPACE:-}"
 TOKEN="${DOORGOOSE_API_KEY:-}"
-MODE="${DOORGOOSE_HOST_MODE:-auto}"
+MODE="${DOORGOOSE_HOST_MODE:-}"
 HOST_LABEL="${DOORGOOSE_HOST_LABEL:-}"
-INSTALL_DIR="${DOORGOOSE_INSTALL_DIR:-/usr/local/bin}"
+INSTALL_DIR="${DOORGOOSE_INSTALL_DIR:-}"
 SETUP_SYSTEMD="false"
 UNINSTALL="false"
 
@@ -22,11 +41,11 @@ Usage: install-doorgoose.sh [options]
   --token <dg_api_...>     Least-privilege fleet-scoped API key (or set DOORGOOSE_API_KEY)
   --api-url <url>          Control plane URL (default: https://app.doorgoose.com)
   --repo <owner/repo>      GitHub release repository (default: doorgoose/doorgoose-sdk, or DOORGOOSE_RELEASE_REPO)
-  --install-dir <dir>      Target binary install directory (default: /usr/local/bin or ~/.local/bin)
+  --install-dir <dir>      Target binary install directory (default: where it is installed, else /usr/local/bin or ~/.local/bin)
   --mode <auto|server|workstation>  Host discovery mode (default: auto)
   --host-label <name>      Optional host display name override
   --systemd                Install low-impact 5-minute systemd timer on Linux
-  --version <tag>          Release tag (default: v0.9.3)
+  --version <tag>          Release tag (default: the newest release)
   --uninstall              Stop systemd timer and remove installed binary/config
 EOF
 }
@@ -38,15 +57,35 @@ while [[ $# -gt 0 ]]; do
     --api-url) API_URL="${2:-}"; shift 2 ;;
     --repo) REPO="${2:-}"; shift 2 ;;
     --install-dir) INSTALL_DIR="${2:-}"; shift 2 ;;
-    --mode) MODE="${2:-auto}"; shift 2 ;;
+    --mode) MODE="${2:-}"; shift 2 ;;
     --host-label) HOST_LABEL="${2:-}"; shift 2 ;;
-    --version) VERSION="${2:-v0.9.3}"; shift 2 ;;
+    --version) VERSION="${2:-}"; shift 2 ;;
     --systemd) SETUP_SYSTEMD="true"; shift ;;
     --uninstall) UNINSTALL="true"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+# Without root a system install can't be updated, and a second copy must not appear beside it.
+if [[ "$(uname -s)" == "Linux" && "$(id -u)" -ne 0 && ( -e "$ENV_FILE" || -e "${SERVICE_FILE%.service}.timer" ) ]]; then
+  echo "Doorgoose is installed for the whole system on this machine, so run the same command with sudo." >&2
+  exit 1
+fi
+
+# Without root a system install can't be updated, and a second copy must not appear beside it.
+if [[ "$(uname -s)" == "Linux" && "$(id -u)" -ne 0 && ( -e "$ENV_FILE" || -e "${SERVICE_FILE%.service}.timer" ) ]]; then
+  echo "Doorgoose is installed for the whole system on this machine, so run the same command with sudo." >&2
+  exit 1
+fi
+
+# An existing server keeps its program where its service starts it.
+SERVICE_DIR=""
+if [[ -f "$SERVICE_FILE" ]]; then
+  SERVICE_DIR="$(sed -n 's|^ExecStart=\(.*\)/doorgoose daemon .*|\1|p' "$SERVICE_FILE")"
+fi
+SERVICE_DIR="${SERVICE_DIR:-/usr/local/bin}"
+INSTALL_DIR="${INSTALL_DIR:-$SERVICE_DIR}"
 
 if [[ "$UNINSTALL" == "true" ]]; then
   if command -v systemctl >/dev/null 2>&1; then
@@ -55,7 +94,7 @@ if [[ "$UNINSTALL" == "true" ]]; then
     rm -f /etc/systemd/system/doorgoose-agent.service /etc/systemd/system/doorgoose-agent.timer
     systemctl daemon-reload 2>/dev/null || true
   fi
-  rm -f "${INSTALL_DIR}/doorgoose"
+  rm -f "${INSTALL_DIR}/doorgoose" "${INSTALL_DIR}/doorgoose.previous" "${INSTALL_DIR}/doorgoose.new"
   rm -rf /etc/doorgoose /var/lib/doorgoose
   echo "Doorgoose agent uninstalled cleanly."
   exit 0
@@ -73,72 +112,170 @@ case "$ARCH" in
   *) echo "Unsupported architecture: $ARCH (supported: amd64, arm64)" >&2; exit 1 ;;
 esac
 
-CLEAN_VERSION="${VERSION#v}"
-ARCHIVE_NAME="doorgoose_${CLEAN_VERSION}_${OS}_${ARCH}.tar.gz"
-BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+fail() {
+  echo "Error: $1" >&2
+  echo "Nothing was changed." >&2
+  exit 1
+}
 
-echo "Downloading Doorgoose ${VERSION} (${OS}/${ARCH}) from ${REPO}..."
-curl -fsSL "${BASE_URL}/${ARCHIVE_NAME}" -o "${TMP_DIR}/${ARCHIVE_NAME}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+if ! command -v openssl >/dev/null 2>&1; then
+  fail "openssl is needed to check the release signature. Install the package openssl (apt-get install openssl, or dnf install openssl) and run this again."
+fi
+
+TMP_DIR="$(mktemp -d)"
+NEW_FILE=""
+trap 'rm -rf "$TMP_DIR"; if [[ -n "$NEW_FILE" ]]; then rm -f "$NEW_FILE"; fi' EXIT
+
+VERSION="${VERSION#v}"
+if [[ -n "$VERSION" ]]; then
+  SUMS_URL="${RELEASE_HOST}/${REPO}/releases/download/v${VERSION}"
+else
+  SUMS_URL="${RELEASE_HOST}/${REPO}/releases/latest/download"
+fi
+curl -fsSL "${SUMS_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt" ||
+  fail "could not download SHA256SUMS.txt from ${SUMS_URL}. Check the version and the network, then run this again."
+curl -fsSL "${SUMS_URL}/SHA256SUMS.txt.sig" -o "${TMP_DIR}/SHA256SUMS.txt.sig" ||
+  fail "could not download the release signature. Releases up to 0.9.3 were not signed, so this installer refuses them. Choose a newer version, or run this again if the network failed."
+
+printf '%s\n' "$RELEASE_KEYS" | awk -v dir="$TMP_DIR" '/BEGIN PUBLIC KEY/ { n++ } n { print > (dir "/key" n ".pem") }'
+SIGNED="false"
+for key in "$TMP_DIR"/key*.pem; do
+  if openssl dgst -sha256 -verify "$key" -signature "${TMP_DIR}/SHA256SUMS.txt.sig" "${TMP_DIR}/SHA256SUMS.txt" >/dev/null 2>&1; then
+    SIGNED="true"
+  fi
+done
+[[ "$SIGNED" == "true" ]] ||
+  fail "the release signature is wrong, so these files may not be from Doorgoose. Do not install them. Tell Doorgoose support which address you used."
+
+SIGNED_VERSION="$(sed -n 's/^# doorgoose-version \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' "${TMP_DIR}/SHA256SUMS.txt")"
+[[ -n "$SIGNED_VERSION" ]] || fail "the signed checksum list names no version."
+if [[ -n "$VERSION" && "$VERSION" != "$SIGNED_VERSION" ]]; then
+  fail "you asked for ${VERSION}, but the signed files are version ${SIGNED_VERSION}."
+fi
+
+# Without --version, never go back to an older release.
+if [[ -z "$VERSION" && -x "${INSTALL_DIR}/doorgoose" ]]; then
+  INSTALLED="$("${INSTALL_DIR}/doorgoose" version </dev/null 2>/dev/null | awk '{ sub(/-.*/, "", $2); print $2 }' || true)"
+  if [[ "$INSTALLED" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    IFS=. read -r a1 a2 a3 <<< "$INSTALLED"
+    IFS=. read -r b1 b2 b3 <<< "$SIGNED_VERSION"
+    if (( 10#$b1 < 10#$a1 || (10#$b1 == 10#$a1 && (10#$b2 < 10#$a2 || (10#$b2 == 10#$a2 && 10#$b3 < 10#$a3))) )); then
+      fail "the newest release offered is ${SIGNED_VERSION}, older than the installed ${INSTALLED}. To go back on purpose, add --version v${SIGNED_VERSION}."
+    fi
+  fi
+fi
+
+CLEAN_VERSION="$SIGNED_VERSION"
+ARCHIVE_NAME="doorgoose_${CLEAN_VERSION}_${OS}_${ARCH}.tar.gz"
+BASE_URL="${RELEASE_HOST}/${REPO}/releases/download/v${CLEAN_VERSION}"
+
+echo "Downloading Doorgoose v${CLEAN_VERSION} (${OS}/${ARCH}) from ${REPO}..."
+curl -fsSL "${BASE_URL}/${ARCHIVE_NAME}" -o "${TMP_DIR}/${ARCHIVE_NAME}" ||
+  fail "could not download ${ARCHIVE_NAME}. Run this again."
 
 EXPECTED_SHA="$(awk -v f="${ARCHIVE_NAME}" '{ sub(/^\*/, "", $2); if ($2 == f) { print $1; exit } }' "${TMP_DIR}/SHA256SUMS.txt")"
-if [[ -z "$EXPECTED_SHA" ]]; then
-  echo "Error: checksum entry for ${ARCHIVE_NAME} not found in SHA256SUMS.txt" >&2
-  exit 1
-fi
+[[ -n "$EXPECTED_SHA" ]] || fail "checksum entry for ${ARCHIVE_NAME} not found in SHA256SUMS.txt."
 
 if command -v sha256sum >/dev/null 2>&1; then
   ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ARCHIVE_NAME}" | awk '{ print $1 }')"
 elif command -v shasum >/dev/null 2>&1; then
   ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE_NAME}" | awk '{ print $1 }')"
 else
-  echo "Error: sha256sum or shasum is required to verify archive integrity" >&2
-  exit 1
+  fail "sha256sum or shasum is required to verify the download."
 fi
 
-if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
-  echo "Error: SHA-256 mismatch for ${ARCHIVE_NAME} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})" >&2
-  exit 1
-fi
-echo "Verified SHA-256 (${ACTUAL_SHA:0:16}...) against SHA256SUMS.txt."
+[[ "$ACTUAL_SHA" == "$EXPECTED_SHA" ]] ||
+  fail "SHA-256 mismatch for ${ARCHIVE_NAME}. The download is damaged or was changed. Run this again, and tell Doorgoose support if it repeats."
+echo "Verified the release signature and SHA-256 (${ACTUAL_SHA:0:16}...)."
 
 mkdir -p "${TMP_DIR}/extract"
 tar -xzf "${TMP_DIR}/${ARCHIVE_NAME}" -C "${TMP_DIR}/extract"
-if [[ ! -f "${TMP_DIR}/extract/doorgoose" ]]; then
-  echo "Error: archive ${ARCHIVE_NAME} did not contain expected doorgoose binary" >&2
-  exit 1
-fi
+[[ -f "${TMP_DIR}/extract/doorgoose" ]] || fail "archive ${ARCHIVE_NAME} did not contain the doorgoose program."
 
 mkdir -p "$INSTALL_DIR" 2>/dev/null || true
 if [[ ! -w "$INSTALL_DIR" ]]; then
   INSTALL_DIR="${HOME}/.local/bin"
   mkdir -p "$INSTALL_DIR"
 fi
-install -m 0755 "${TMP_DIR}/extract/doorgoose" "${INSTALL_DIR}/doorgoose"
-echo "Installed ${INSTALL_DIR}/doorgoose ($("${INSTALL_DIR}/doorgoose" version))"
+
+# Only a call with a key may change a server's settings, service or timer. Without one, a server that
+# already reports gets the new program, and a copy put in another folder leaves the server alone.
+KEYED="false"
+if [[ -n "$TOKEN" ]]; then KEYED="true"; else SETUP_SYSTEMD="false"; fi
+EXISTING="false"
+STATE_HOME="$HOME"
+if [[ "$OS" == "linux" && "$(id -u)" -eq 0 && -f "$ENV_FILE" ]] &&
+  [[ "$KEYED" == "true" || "${INSTALL_DIR%/}" == "$SERVICE_DIR" ]]; then
+  EXISTING="true"
+  STATE_HOME="$STATE_DIR"
+  if [[ "$KEYED" != "true" ]]; then
+    WORKSPACE="" API_URL="" MODE="" HOST_LABEL=""
+  fi
+fi
+saved() {
+  if [[ "$EXISTING" == "true" ]]; then
+    sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1
+  fi
+}
+WORKSPACE="${WORKSPACE:-$(saved DOORGOOSE_WORKSPACE)}"
+TOKEN="${TOKEN:-$(saved DOORGOOSE_API_KEY)}"
+API_URL="${API_URL:-$(saved DOORGOOSE_API_URL)}"
+API_URL="${API_URL:-https://app.doorgoose.com}"
+MODE="${MODE:-$(saved DOORGOOSE_HOST_MODE)}"
+MODE="${MODE:-auto}"
+HOST_LABEL="${HOST_LABEL:-$(saved DOORGOOSE_HOST_LABEL)}"
+if [[ "$SETUP_SYSTEMD" == "true" && "$OS" == "linux" && "$(id -u)" -eq 0 ]]; then
+  mkdir -p "$STATE_DIR" /etc/doorgoose
+  chmod 0700 "$STATE_DIR" /etc/doorgoose
+  STATE_HOME="$STATE_DIR"
+fi
+
+# The new program goes beside the old one and reports from there, so a failure leaves the old one running.
+NEW_FILE="${INSTALL_DIR}/doorgoose.new"
+install -m 0755 "${TMP_DIR}/extract/doorgoose" "$NEW_FILE"
+NEW_LINE="$("$NEW_FILE" version </dev/null)" || fail "the new program does not start on this machine."
+
+if [[ -n "$WORKSPACE" && -n "$TOKEN" ]]; then
+  echo "Reporting to workspace '${WORKSPACE}' with the new version..."
+  EXTRA_ARGS=(--once --workspace "$WORKSPACE" --api-url "$API_URL" --mode "$MODE" --home "$STATE_HOME")
+  if [[ -n "$HOST_LABEL" ]]; then
+    EXTRA_ARGS+=(--host-label "$HOST_LABEL")
+  fi
+  (
+    # Other settings of this server, such as a proxy, apply to this report too.
+    if [[ "$EXISTING" == "true" ]]; then
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then export "${line?}"; fi
+      done < "$ENV_FILE"
+    fi
+    DOORGOOSE_API_KEY="$TOKEN" "$NEW_FILE" daemon "${EXTRA_ARGS[@]}" </dev/null
+  ) || fail "the new version could not report to ${API_URL}. Fix what is shown above and run this again."
+fi
+
+if [[ -f "${INSTALL_DIR}/doorgoose" ]]; then
+  cp -p "${INSTALL_DIR}/doorgoose" "${INSTALL_DIR}/doorgoose.previous"
+fi
+mv -f "$NEW_FILE" "${INSTALL_DIR}/doorgoose"
+NEW_FILE=""
+echo "Installed ${INSTALL_DIR}/doorgoose (${NEW_LINE})"
 echo "Before your first scan, get the scanners with: ${INSTALL_DIR}/doorgoose setup"
 
 if [[ -z "$WORKSPACE" || -z "$TOKEN" ]]; then
-  echo "Binary installed. Enroll any host with:"
+  echo "Binary installed. Each server or laptop needs its own key. Enroll this one with:"
   echo "  DOORGOOSE_API_KEY=<fleet-key> ${INSTALL_DIR}/doorgoose daemon --once --workspace <slug>"
   exit 0
 fi
 
-STATE_HOME="$HOME"
-if [[ "$SETUP_SYSTEMD" == "true" && "$OS" == "linux" && "$(id -u)" -eq 0 ]]; then
-  mkdir -p /var/lib/doorgoose /etc/doorgoose
-  chmod 0700 /var/lib/doorgoose /etc/doorgoose
-  STATE_HOME="/var/lib/doorgoose"
+# A new key saves what was given with it. Lines added by hand stay.
+if [[ "$EXISTING" == "true" && "$KEYED" == "true" ]]; then
+  umask 077
+  {
+    grep -Ev '^DOORGOOSE_(API_URL|WORKSPACE|API_KEY|HOST_MODE|HOST_LABEL)=' "$ENV_FILE" || true
+    printf 'DOORGOOSE_API_URL=%s\nDOORGOOSE_WORKSPACE=%s\nDOORGOOSE_API_KEY=%s\nDOORGOOSE_HOST_MODE=%s\nDOORGOOSE_HOST_LABEL=%s\n' \
+      "$API_URL" "$WORKSPACE" "$TOKEN" "$MODE" "$HOST_LABEL"
+  } > "${ENV_FILE}.new"
+  mv -f "${ENV_FILE}.new" "$ENV_FILE"
 fi
-
-echo "Enrolling host into workspace '${WORKSPACE}' via Ed25519 DPoP..."
-EXTRA_ARGS=(--once --workspace "$WORKSPACE" --api-url "$API_URL" --mode "$MODE" --home "$STATE_HOME")
-if [[ -n "$HOST_LABEL" ]]; then
-  EXTRA_ARGS+=(--host-label "$HOST_LABEL")
-fi
-DOORGOOSE_API_KEY="$TOKEN" "${INSTALL_DIR}/doorgoose" daemon "${EXTRA_ARGS[@]}"
 
 if [[ "$SETUP_SYSTEMD" == "true" ]]; then
   if [[ "$OS" != "linux" ]] || ! command -v systemctl >/dev/null 2>&1; then
@@ -151,6 +288,7 @@ if [[ "$SETUP_SYSTEMD" == "true" ]]; then
   fi
 
   umask 077
+  if [[ "$EXISTING" != "true" ]]; then
   cat > /etc/doorgoose/agent.env << EOF
 DOORGOOSE_API_URL=${API_URL}
 DOORGOOSE_WORKSPACE=${WORKSPACE}
@@ -159,6 +297,7 @@ DOORGOOSE_HOST_MODE=${MODE}
 DOORGOOSE_HOST_LABEL=${HOST_LABEL}
 EOF
   chmod 0600 /etc/doorgoose/agent.env
+  fi
 
   cat > /etc/systemd/system/doorgoose-agent.service << EOF
 [Unit]
@@ -199,3 +338,7 @@ EOF
   systemctl restart doorgoose-agent.timer
   echo "Enabled doorgoose-agent.timer (5-minute read-only heartbeats, capped at 128M RAM / 10% CPU)."
 fi
+}
+
+# The braces keep a line cut after "main" from running without its arguments.
+{ main "$@"; }
