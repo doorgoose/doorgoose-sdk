@@ -53,6 +53,20 @@ These sit inside your app and block known attacks. If Doorgoose can't be reached
 | `guard-php/` | PHP 8.1+ | Clone this repository, then add `guard-php` as a Composer path repository |
 | `guard-rust/` | Rust 2021 | `doorgoose-guard-core = { git = "https://github.com/doorgoose/doorgoose-sdk.git", tag = "v0.9.5" }` |
 
+## Checking a download by hand
+
+The install script and `doorgoose update` do this for you. The public key comes from the app, so a changed download can't bring its own.
+
+```sh
+base=https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.5
+curl -fsSLO $base/doorgoose_0.9.5_linux_amd64.tar.gz -O $base/SHA256SUMS.txt -O $base/SHA256SUMS.txt.sig
+curl -fsSL https://app.doorgoose.com/install.sh | sed -n '/^-----BEGIN PUBLIC KEY/,/^-----END PUBLIC KEY/p' > doorgoose.pub
+openssl dgst -sha256 -verify doorgoose.pub -signature SHA256SUMS.txt.sig SHA256SUMS.txt
+sha256sum --check --ignore-missing SHA256SUMS.txt
+```
+
+The first check has to say `Verified OK` and the second has to say `OK` after the file name. If one of them doesn't, don't install the file.
+
 ## Checking a Doorgoose receipt
 
 `cli/` is a small tool that checks a signed Doorgoose evidence file without going online.
