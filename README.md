@@ -32,7 +32,7 @@ The [opengrep rules](https://github.com/opengrep/opengrep-rules) have their own 
 ## Pull request check
 
 ```yaml
-- uses: doorgoose/doorgoose-sdk/actions/pr-gate@v0.9.11
+- uses: doorgoose/doorgoose-sdk/actions/pr-gate@v0.9.12
   with:
     api-key: ${{ secrets.DOORGOOSE_API_KEY }}
     workspace: your-workspace
@@ -44,22 +44,22 @@ These sit inside your app and block known attacks. If Doorgoose can't be reached
 
 | Folder | For | Install |
 |---|---|---|
-| `guard-node/` | Node.js 20+ and Cloudflare Workers | `npm install https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.11/doorgoose-guard-0.9.11.tgz` |
-| `guard-go/` | Go 1.22+ | `go get github.com/doorgoose/doorgoose-sdk/guard-go@v0.9.11` |
-| `guard-python/` | Python 3.10+ | `pip install "git+https://github.com/doorgoose/doorgoose-sdk.git@v0.9.11#subdirectory=guard-python"` |
-| `guard-ruby/` | Ruby 3.0+ | `curl -fsSL https://raw.githubusercontent.com/doorgoose/doorgoose-sdk/v0.9.11/guard-ruby/doorgoose_guard.rb -o lib/doorgoose_guard.rb` |
+| `guard-node/` | Node.js 20+ and Cloudflare Workers | `npm install https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.12/doorgoose-guard-0.9.12.tgz` |
+| `guard-go/` | Go 1.22+ | `go get github.com/doorgoose/doorgoose-sdk/guard-go@v0.9.12` |
+| `guard-python/` | Python 3.10+ | `pip install "git+https://github.com/doorgoose/doorgoose-sdk.git@v0.9.12#subdirectory=guard-python"` |
+| `guard-ruby/` | Ruby 3.0+ | `curl -fsSL https://raw.githubusercontent.com/doorgoose/doorgoose-sdk/v0.9.12/guard-ruby/doorgoose_guard.rb -o lib/doorgoose_guard.rb` |
 | `guard-java/` | Java 17+ | Clone this repository, then run `mvn install` in `guard-java` |
 | `guard-dotnet/` | .NET 8 | Clone this repository, then add a reference to `guard-dotnet/Doorgoose.Guard.csproj` |
 | `guard-php/` | PHP 8.1+ | Clone this repository, then add `guard-php` as a Composer path repository |
-| `guard-rust/` | Rust 2021 | `doorgoose-guard-core = { git = "https://github.com/doorgoose/doorgoose-sdk.git", tag = "v0.9.11" }` |
+| `guard-rust/` | Rust 2021 | `doorgoose-guard-core = { git = "https://github.com/doorgoose/doorgoose-sdk.git", tag = "v0.9.12" }` |
 
 ## Checking a download by hand
 
 The install script and `doorgoose update` do this for you. The public key comes from the app, so a changed download can't bring its own.
 
 ```sh
-base=https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.11
-curl -fsSLO $base/doorgoose_0.9.11_linux_amd64.tar.gz -O $base/SHA256SUMS.txt -O $base/SHA256SUMS.txt.sig
+base=https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.12
+curl -fsSLO $base/doorgoose_0.9.12_linux_amd64.tar.gz -O $base/SHA256SUMS.txt -O $base/SHA256SUMS.txt.sig
 curl -fsSL https://app.doorgoose.com/install.sh | sed -n '/^-----BEGIN PUBLIC KEY/,/^-----END PUBLIC KEY/p' > doorgoose.pub
 openssl dgst -sha256 -verify doorgoose.pub -signature SHA256SUMS.txt.sig SHA256SUMS.txt
 sha256sum --check --ignore-missing SHA256SUMS.txt
@@ -72,7 +72,7 @@ The first check has to say `Verified OK` and the second has to say `OK` after th
 `cli/` is a small tool that checks a signed Doorgoose evidence file without going online.
 
 ```bash
-go install github.com/doorgoose/doorgoose-sdk/cli/cmd/doorgoose@v0.9.11
+go install github.com/doorgoose/doorgoose-sdk/cli/cmd/doorgoose@v0.9.12
 doorgoose verify-receipt evidence.json
 ```
 
