@@ -1,10 +1,12 @@
 # frozen_string_literal: true
 
 require 'digest'
+require 'fileutils'
 require 'json'
 require 'minitest/autorun'
 require 'socket'
 require 'stringio'
+require 'tmpdir'
 require_relative './doorgoose_guard'
 
 module Ed25519TestSigner
@@ -368,6 +370,28 @@ class DoorgooseGuardMiddlewareTest < Minitest::Test
     assert_equal ['heartbeat'], tel_events.map { |e| e[:category] }
   end
 
+  def test_every_path_in_the_shared_list_gets_the_expected_answer
+    data = JSON.parse(File.read(File.expand_path('../guard-path-cases.json', __dir__), encoding: 'UTF-8'))
+    seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-path-cases-000001')
+    pub_b64 = [pub].pack('m0')
+    wrong = []
+    data['groups'].each do |group|
+      mw = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'checkout-api', api_key: '',
+                                        mode: :block, bundle_refresh_interval: 0)
+      bytes = JSON.generate({ bundleVersion: 'test#1', revision: 1,
+                              virtualPatches: [block_rule('vp_case', '').except(:method).merge(group['rule'].transform_keys(&:to_sym))] })
+      assert mw.apply_policy_bundle(bytes, [Ed25519TestSigner.sign(seed, bytes)].pack('m0'), pub_b64)
+      group['cases'].each do |c|
+        status, = mw.call({ 'REQUEST_METHOD' => c['method'], 'PATH_INFO' => c['path'], 'QUERY_STRING' => '',
+                            'CONTENT_TYPE' => 'text/plain', 'CONTENT_LENGTH' => c['body'].to_s.bytesize.to_s,
+                            'rack.input' => StringIO.new(c['body'].to_s) })
+        wrong << "#{group['name']}: #{c['path']}" if (status == 403) != c['blocked']
+      end
+      mw.shutdown(timeout: 0.5)
+    end
+    assert_empty wrong
+  end
+
   def test_shared_protection_rule_cases
     cases_path = File.expand_path('../guard-cases.json', __dir__)
     data = JSON.parse(File.read(cases_path, encoding: 'UTF-8'))
@@ -620,10 +644,11 @@ class DoorgooseGuardMiddlewareTest < Minitest::Test
     end
   end
 
-  def signed_bundle(seed, revision:, rules: [], workspace_id: nil)
+  def signed_bundle(seed, revision:, rules: [], workspace_id: nil, published_at: nil)
     doc = { bundleVersion: "v#{revision}", revision: revision, virtualPatches: rules,
             aiMcpGuardrails: { reversibleTokenization: false } }
     doc[:workspaceId] = workspace_id unless workspace_id.nil?
+    doc[:publishedAt] = published_at unless published_at.nil?
     bytes = JSON.generate(doc)
     [bytes, [Ed25519TestSigner.sign(seed, bytes)].pack('m0')]
   end
@@ -857,5 +882,449 @@ class DoorgooseGuardMiddlewareTest < Minitest::Test
   def test_percent_decoding_reads_utf8_bytes_and_decodes_twice
     assert_equal "\u00e9", DoorgooseGuardMiddleware.lenient_percent_decode('%C3%A9')
     assert_equal 'A', DoorgooseGuardMiddleware.lenient_percent_decode('%2541')
+  end
+
+  # Runs one POST through the middleware with the given rules. Returns status, what the app read, and the middleware.
+  def long_body_status(rules, data)
+    seen = nil
+    app = lambda do |env|
+      seen = env['rack.input'].read
+      [200, {}, ['ok']]
+    end
+    mw = DoorgooseGuardMiddleware.new(app, service: 'long-body-ruby', api_key: '', mode: :block, bundle_refresh_interval: 0)
+    unless rules.empty?
+      seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-longbody-seed-0008')
+      bytes, sig = signed_bundle(seed, revision: 1, rules: rules)
+      assert_equal true, mw.apply_policy_bundle(bytes, sig, [pub].pack('m0'))
+    end
+    status, _headers, _body = mw.call({ 'REQUEST_METHOD' => 'POST', 'PATH_INFO' => '/api/body', 'QUERY_STRING' => '',
+                                        'CONTENT_TYPE' => 'application/json', 'CONTENT_LENGTH' => data.bytesize.to_s,
+                                        'rack.input' => StringIO.new(data) })
+    [status, seen, mw]
+  end
+
+  def test_body_rule_blocks_a_hit_after_20_kb_or_700_kb_of_filler_and_passes_the_app_every_byte
+    rules = [block_rule('vp_body', '/api/*', method: 'POST', pattern: 'forbidden', target: 'body')]
+    [20_000, 700_000].each do |filler|
+      status, seen, mw = long_body_status(rules, ('a' * filler + 'forbidden').b)
+      assert_equal 403, status
+      assert_nil seen
+      mw.shutdown(timeout: 0.5)
+
+      clean = ('a' * filler + 'ok').b
+      status, seen, mw = long_body_status(rules, clean)
+      assert_equal 200, status
+      assert_equal clean, seen.b
+      mw.shutdown(timeout: 0.5)
+    end
+  end
+
+  def test_a_body_over_1_mib_is_cut_into_two_halves_and_counted_once
+    rules = [block_rule('vp_tail', '/api/*', method: 'POST', pattern: 'forbidden', target: 'body')]
+    status, seen, mw = long_body_status(rules, ('a' * 1_500_000 + 'forbidden').b)
+    assert_equal 403, status
+    assert_nil seen
+    assert_equal 1, mw.not_fully_checked_requests
+    mw.shutdown(timeout: 0.5)
+  end
+
+  def test_a_body_over_8_mib_is_never_blocked_for_size_and_is_counted
+    rules = [block_rule('vp_huge', '/api/*', method: 'POST', pattern: 'forbidden', target: 'body')]
+    data = ('a' * (9 * 1024 * 1024) + 'forbidden').b
+    status, seen, mw = long_body_status(rules, data)
+    assert_equal 200, status
+    assert_equal data, seen.b
+    assert_equal 1, mw.not_fully_checked_requests
+    mw.shutdown(timeout: 0.5)
+  end
+
+  def test_builtin_checks_still_skip_bodies_over_64_kb
+    status, seen, mw = long_body_status([], ('a' * 700_000 + ' union select 1').b)
+    assert_equal 200, status
+    assert_equal 0, mw.not_fully_checked_requests
+    mw.shutdown(timeout: 0.5)
+  end
+
+  def test_body_rule_on_one_route_does_not_make_a_large_body_on_another_route_wait
+    seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-scope-seed-0010')
+    rack_in = CountingRackInput.new(('a' * 700_000).b)
+    consumed_before_app = nil
+    seen = nil
+    app = lambda do |env|
+      consumed_before_app = rack_in.consumed
+      seen = env['rack.input'].read
+      [200, {}, ['ok']]
+    end
+    mw = DoorgooseGuardMiddleware.new(app, service: 'scope-ruby', api_key: '', mode: :block, bundle_refresh_interval: 0)
+    bytes, sig = signed_bundle(seed, revision: 1, rules: [block_rule('vp_admin_body', '/api/admin', method: 'POST', pattern: 'forbidden', target: 'body')])
+    assert_equal true, mw.apply_policy_bundle(bytes, sig, [pub].pack('m0'))
+    status, _headers, _body = mw.call({ 'REQUEST_METHOD' => 'POST', 'PATH_INFO' => '/api/other', 'QUERY_STRING' => '',
+                                        'CONTENT_TYPE' => 'application/json', 'CONTENT_LENGTH' => '700000',
+                                        'rack.input' => rack_in })
+    assert_equal 200, status
+    assert_operator consumed_before_app, :<=, 16_384
+    assert_equal 700_000, seen.bytesize
+    mw.shutdown(timeout: 0.5)
+  end
+
+  def test_route_rule_matches_cleaned_paths_and_passes_ordinary_requests
+    seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-route-seed-0009')
+    mw = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'route-ruby',
+                                      api_key: '', mode: :block, bundle_refresh_interval: 0)
+    bytes, sig = signed_bundle(seed, revision: 1, rules: [block_rule('vp_route', '/api/x')])
+    assert_equal true, mw.apply_policy_bundle(bytes, sig, [pub].pack('m0'))
+    ['/api/%2e/x', '/api//x', '/api/a/../x', '/api%2Fx', '/api%252Fx'].each do |path|
+      assert_equal false, mw.inspect_request('GET', path, '')[:allowed], path
+    end
+    assert_equal 403, mw.call({ 'REQUEST_METHOD' => 'GET', 'PATH_INFO' => '/api%2Fx', 'QUERY_STRING' => '' })[0]
+    assert_equal true, mw.inspect_request('GET', '/public/x', '')[:allowed]
+    assert_equal true, mw.inspect_request('GET', '/api/y', '')[:allowed]
+    mw.shutdown(timeout: 0.5)
+  end
+
+  def test_route_rule_is_not_dodged_by_a_trailing_slash_or_semicolon_parts
+    seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-semicolon-seed-0011')
+    mw = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'semi-ruby',
+                                      api_key: '', mode: :block, bundle_refresh_interval: 0)
+    bytes, sig = signed_bundle(seed, revision: 1, rules: [block_rule('vp_export', '/api/admin/export')])
+    assert_equal true, mw.apply_policy_bundle(bytes, sig, [pub].pack('m0'))
+    ['/api/admin/export', '/api/admin/export/', '/api/admin;x/export', '/api/admin;x/export/', '/api/admin/;x/export'].each do |path|
+      assert_equal false, mw.inspect_request('GET', path, '')[:allowed], path
+    end
+    assert_equal true, mw.inspect_request('GET', '/api/admin/exports', '')[:allowed]
+    mw.shutdown(timeout: 0.5)
+  end
+
+  def test_decoded_question_mark_and_space_stay_part_of_the_cleaned_path
+    seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-decoded-seed-0012')
+    mw = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'decoded-ruby',
+                                      api_key: '', mode: :block, bundle_refresh_interval: 0)
+    bytes, sig = signed_bundle(seed, revision: 1, rules: [block_rule('vp_dec_admin', '/api/admin'),
+                                                          block_rule('vp_dec_q', '/api/q'),
+                                                          block_rule('vp_dec_space', '/admin*')])
+    assert_equal true, mw.apply_policy_bundle(bytes, sig, [pub].pack('m0'))
+    assert_equal false, mw.inspect_request('GET', '/api/a%3F/../admin', '')[:allowed]
+    assert_equal true, mw.inspect_request('GET', '/api/q%3F/other', '')[:allowed]
+    assert_equal true, mw.inspect_request('GET', '/x%20/admin/page', '')[:allowed]
+    assert_equal false, mw.inspect_request('GET', '/api/q', '')[:allowed]
+    assert_equal false, mw.inspect_request('GET', '/admin/page', '')[:allowed]
+    mw.shutdown(timeout: 0.5)
+  end
+
+  def test_a_900_kb_body_without_percent_or_plus_is_matched_as_one_string_of_its_own_size
+    require 'objspace'
+    seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-copy-seed-0013')
+    data = ('a' * 900_000).b
+    big_inputs = []
+    klass = DoorgooseGuardMiddleware
+    original = klass.method(:match_safe_wildcard)
+    klass.define_singleton_method(:match_safe_wildcard) do |pattern, input, **kw|
+      big_inputs << ObjectSpace.memsize_of(input) if input.bytesize > 500_000
+      original.call(pattern, input, **kw)
+    end
+    status, seen, mw = long_body_status([block_rule('vp_copy', '/api/*', method: 'POST', pattern: 'forbidden', target: 'body')], data)
+    assert_equal 200, status
+    assert_equal data, seen.b
+    assert_equal 1, big_inputs.length
+    assert_operator big_inputs.first, :<, 1_000_000
+    mw.shutdown(timeout: 0.5)
+  ensure
+    klass.define_singleton_method(:match_safe_wildcard, original) if original
+  end
+
+  def test_without_state_dir_nothing_is_saved_and_restart_accepts_older_revision
+    seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-state-disabled-001')
+    pub_b64 = [pub].pack('m0')
+    rev5, sig5 = signed_bundle(seed, revision: 5, workspace_id: 'ws_alpha', rules: [block_rule('vp5', '/api/five/*')])
+    rev4, sig4 = signed_bundle(seed, revision: 4, workspace_id: 'ws_alpha', rules: [block_rule('vp4', '/api/four/*')])
+
+    prev_env = ENV['DOORGOOSE_GUARD_STATE_DIR']
+    ENV.delete('DOORGOOSE_GUARD_STATE_DIR')
+    begin
+      g1 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                        mode: :block, workspace_id: 'ws_alpha', bundle_refresh_interval: 0)
+      assert_equal true, g1.apply_policy_bundle(rev5, sig5, pub_b64)
+      g1.shutdown(timeout: 0.5)
+
+      g2 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                        mode: :block, workspace_id: 'ws_alpha', bundle_refresh_interval: 0)
+      assert_equal true, g2.apply_policy_bundle(rev4, sig4, pub_b64)
+      assert_equal false, g2.inspect_request('GET', '/api/four/x', '')[:allowed]
+      g2.shutdown(timeout: 0.5)
+    ensure
+      prev_env.nil? ? ENV.delete('DOORGOOSE_GUARD_STATE_DIR') : ENV['DOORGOOSE_GUARD_STATE_DIR'] = prev_env
+    end
+  end
+
+  def test_state_dir_and_env_refuse_older_accept_equal_and_newer_and_match_js_format
+    seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-state-restart-002')
+    pub_b64 = [pub].pack('m0')
+    spki_b64 = [DoorgooseGuardMiddleware::ED25519_SPKI_PREFIX + pub].pack('m0')
+    Dir.mktmpdir('dg-guard-ruby-rev-') do |dir|
+      rev5, sig5 = signed_bundle(seed, revision: 5, workspace_id: 'ws_alpha',
+                                 published_at: '2027-01-02T00:00:00Z',
+                                 rules: [block_rule('vp5', '/api/five/*')])
+      rev4, sig4 = signed_bundle(seed, revision: 4, workspace_id: 'ws_alpha',
+                                 published_at: '2027-01-02T00:00:00Z',
+                                 rules: [block_rule('vp4', '/api/four/*')])
+      rev6, sig6 = signed_bundle(seed, revision: 6, workspace_id: 'ws_alpha',
+                                 published_at: '2027-01-02T01:00:00Z',
+                                 rules: [block_rule('vp6', '/api/six/*')])
+
+      current_bytes = rev5
+      current_sig = sig5
+      fetcher = lambda do |_url, _headers, _timeout|
+        body = JSON.generate({ payload: [current_bytes].pack('m0'), signature: current_sig })
+        [200, { 'ETag' => '"etag"' }, body]
+      end
+
+      g1 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api',
+                                        api_key: 'dg_guard_secret_never_stored', public_key: pub_b64,
+                                        workspace_id: 'ws_alpha', state_dir: dir, mode: :block,
+                                        bundle_refresh_interval: 0, bundle_fetcher: fetcher)
+      assert_equal true, g1.refresh_bundle
+      g1.shutdown(timeout: 0.5)
+
+      entries = Dir.children(dir)
+      assert_equal 1, entries.size, 'expected one state file and no leftover temp files'
+      expected_hash = Digest::SHA256.hexdigest(JSON.generate(['v1', 'ws_alpha', pub_b64]))[0, 32]
+      assert_equal "guard-revision-#{expected_hash}.json", entries.first
+      assert_equal entries.first, DoorgooseGuardMiddleware.state_file_name('ws_alpha', DoorgooseGuardMiddleware.normalize_public_key_b64(spki_b64))
+
+      file_path = File.join(dir, entries.first)
+      assert_equal 0o600, File.stat(file_path).mode & 0o777
+      content = File.read(file_path)
+      refute_includes content, 'dg_guard_secret_never_stored'
+      parsed = JSON.parse(content)
+      assert_equal 1, parsed['version']
+      assert_equal 5, parsed['revision']
+      assert_equal 1_798_848_000_000, parsed['publishedAtMs']
+
+      # Restart using DOORGOOSE_GUARD_STATE_DIR: older rev 4 refused via refresh_bundle
+      prev_env = ENV['DOORGOOSE_GUARD_STATE_DIR']
+      ENV['DOORGOOSE_GUARD_STATE_DIR'] = dir
+      begin
+        current_bytes = rev4
+        current_sig = sig4
+        g2 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api',
+                                          api_key: 'dg_guard_secret_never_stored', public_key: pub_b64,
+                                          workspace_id: 'ws_alpha', mode: :block,
+                                          bundle_refresh_interval: 0, bundle_fetcher: fetcher)
+        assert_equal false, g2.refresh_bundle
+        assert_equal true, g2.inspect_request('GET', '/api/four/x', '')[:allowed]
+        # Equal revision rev 5 is accepted
+        assert_equal true, g2.apply_policy_bundle(rev5, sig5, pub_b64)
+        assert_equal false, g2.inspect_request('GET', '/api/five/x', '')[:allowed]
+        # Newer revision rev 6 is accepted and saved
+        assert_equal true, g2.apply_policy_bundle(rev6, sig6, pub_b64)
+        assert_equal false, g2.inspect_request('GET', '/api/six/x', '')[:allowed]
+        assert_equal true, g2.inspect_request('GET', '/api/five/x', '')[:allowed]
+        g2.shutdown(timeout: 0.5)
+      ensure
+        prev_env.nil? ? ENV.delete('DOORGOOSE_GUARD_STATE_DIR') : ENV['DOORGOOSE_GUARD_STATE_DIR'] = prev_env
+      end
+
+      assert_equal 6, JSON.parse(File.read(file_path))['revision']
+
+      # Next restart refuses rev 5 and accepts rev 6
+      g3 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                        workspace_id: 'ws_alpha', state_dir: dir, mode: :block,
+                                        bundle_refresh_interval: 0)
+      assert_equal false, g3.apply_policy_bundle(rev5, sig5, pub_b64)
+      assert_equal true, g3.apply_policy_bundle(rev6, sig6, pub_b64)
+      g3.shutdown(timeout: 0.5)
+    end
+  end
+
+  def test_another_workspace_keeps_separate_state_and_wrong_workspace_never_touches_disk
+    seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-state-two-ws-003')
+    pub_b64 = [pub].pack('m0')
+    Dir.mktmpdir('dg-guard-ruby-ws-') do |dir|
+      alpha10, alpha10_sig = signed_bundle(seed, revision: 10, workspace_id: 'ws_alpha', rules: [block_rule('vp_a10', '/api/alpha/*')])
+      alpha9, alpha9_sig = signed_bundle(seed, revision: 9, workspace_id: 'ws_alpha', rules: [block_rule('vp_a9', '/api/alpha-old/*')])
+      beta2, beta2_sig = signed_bundle(seed, revision: 2, workspace_id: 'ws_beta', rules: [block_rule('vp_b2', '/api/beta/*')])
+      beta1, beta1_sig = signed_bundle(seed, revision: 1, workspace_id: 'ws_beta', rules: [block_rule('vp_b1', '/api/beta-old/*')])
+
+      g_a1 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                          workspace_id: 'ws_alpha', state_dir: dir, mode: :block, bundle_refresh_interval: 0)
+      g_b1 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'billing-api', api_key: '',
+                                          workspace_id: 'ws_beta', state_dir: dir, mode: :block, bundle_refresh_interval: 0)
+
+      # Wrong workspace bundle is refused and must not create a file for ws_beta when applied to ws_alpha
+      assert_equal false, g_a1.apply_policy_bundle(beta2, beta2_sig, pub_b64)
+      assert_equal [], Dir.children(dir)
+
+      assert_equal true, g_a1.apply_policy_bundle(alpha10, alpha10_sig, pub_b64)
+      assert_equal true, g_b1.apply_policy_bundle(beta2, beta2_sig, pub_b64)
+      g_a1.shutdown(timeout: 0.5)
+      g_b1.shutdown(timeout: 0.5)
+
+      files = Dir.children(dir)
+      assert_equal 2, files.size
+      files.each { |f| assert_equal 0o600, File.stat(File.join(dir, f)).mode & 0o777 }
+
+      g_a2 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                          workspace_id: 'ws_alpha', state_dir: dir, mode: :block, bundle_refresh_interval: 0)
+      g_b2 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'billing-api', api_key: '',
+                                          workspace_id: 'ws_beta', state_dir: dir, mode: :block, bundle_refresh_interval: 0)
+
+      assert_equal false, g_a2.apply_policy_bundle(alpha9, alpha9_sig, pub_b64)
+      assert_equal true, g_a2.apply_policy_bundle(alpha10, alpha10_sig, pub_b64)
+      assert_equal false, g_b2.apply_policy_bundle(beta1, beta1_sig, pub_b64)
+      assert_equal true, g_b2.apply_policy_bundle(beta2, beta2_sig, pub_b64)
+      g_a2.shutdown(timeout: 0.5)
+      g_b2.shutdown(timeout: 0.5)
+    end
+  end
+
+  def test_broken_unreadable_and_symlink_state_files_warn_once_and_recover
+    seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-state-broken-004')
+    pub_b64 = [pub].pack('m0')
+    Dir.mktmpdir('dg-guard-ruby-broken-') do |dir|
+      rev5, sig5 = signed_bundle(seed, revision: 5, workspace_id: 'ws_alpha', rules: [block_rule('vp5', '/api/five/*')])
+      rev3, sig3 = signed_bundle(seed, revision: 3, workspace_id: 'ws_alpha', rules: [block_rule('vp3', '/api/three/*')])
+      rev2, sig2 = signed_bundle(seed, revision: 2, workspace_id: 'ws_alpha', rules: [block_rule('vp2', '/api/two/*')])
+
+      g1 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                        workspace_id: 'ws_alpha', state_dir: dir, mode: :block, bundle_refresh_interval: 0)
+      assert_equal true, g1.apply_policy_bundle(rev5, sig5, pub_b64)
+      g1.shutdown(timeout: 0.5)
+
+      file_path = File.join(dir, Dir.children(dir).first)
+      File.write(file_path, '{not-valid-json')
+
+      g2 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                        workspace_id: 'ws_alpha', state_dir: dir, mode: :block, bundle_refresh_interval: 0)
+      _out, err = capture_io do
+        assert_equal true, g2.apply_policy_bundle(rev3, sig3, pub_b64)
+        assert_equal false, g2.apply_policy_bundle(rev2, sig2, pub_b64)
+      end
+      assert_equal 1, err.scan('doorgoose-guard:').size
+      assert_equal false, g2.inspect_request('GET', '/api/three/x', '')[:allowed]
+      assert_equal 3, JSON.parse(File.read(file_path))['revision']
+      g2.shutdown(timeout: 0.5)
+
+      # Unreadable state file (0000): warns once, counts as no memory, replaces atomically
+      if Process.uid != 0
+        File.chmod(0o000, file_path)
+        g3 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                          workspace_id: 'ws_alpha', state_dir: dir, mode: :block, bundle_refresh_interval: 0)
+        _out3, err3 = capture_io do
+          assert_equal true, g3.apply_policy_bundle(rev2, sig2, pub_b64)
+        end
+        assert_equal 1, err3.scan('doorgoose-guard:').size
+        assert_equal 0o600, File.stat(file_path).mode & 0o777
+        assert_equal 2, JSON.parse(File.read(file_path))['revision']
+        g3.shutdown(timeout: 0.5)
+      end
+
+      # Symlink at state file path: O_NOFOLLOW ignores symlink target and replaces symlink atomically
+      target_path = File.join(dir, 'outside-target.json')
+      target_body = JSON.generate({ version: 1, revision: 99 })
+      File.write(target_path, target_body)
+      File.unlink(file_path)
+      File.symlink(target_path, file_path)
+      g4 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                        workspace_id: 'ws_alpha', state_dir: dir, mode: :block, bundle_refresh_interval: 0)
+      _out4, err4 = capture_io do
+        assert_equal true, g4.apply_policy_bundle(rev3, sig3, pub_b64)
+      end
+      assert_equal 1, err4.scan('doorgoose-guard:').size
+      assert_equal target_body, File.read(target_path), 'symlink target must not be modified'
+      assert_equal false, File.symlink?(file_path), 'symlink must be replaced by regular file'
+      assert_equal 3, JSON.parse(File.read(file_path))['revision']
+      g4.shutdown(timeout: 0.5)
+    end
+  end
+
+  def test_unwritable_state_dir_warns_once_and_keeps_enforcing_in_memory
+    skip 'Root ignores directory write permissions' if Process.uid == 0
+    seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-state-ro-005')
+    pub_b64 = [pub].pack('m0')
+    Dir.mktmpdir('dg-guard-ruby-ro-') do |dir|
+      File.chmod(0o555, dir)
+      begin
+        rev5, sig5 = signed_bundle(seed, revision: 5, workspace_id: 'ws_alpha', rules: [block_rule('vp5', '/api/five/*')])
+        rev4, sig4 = signed_bundle(seed, revision: 4, workspace_id: 'ws_alpha', rules: [block_rule('vp4', '/api/four/*')])
+        rev6, sig6 = signed_bundle(seed, revision: 6, workspace_id: 'ws_alpha', rules: [block_rule('vp6', '/api/six/*')])
+
+        mw = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                          workspace_id: 'ws_alpha', state_dir: dir, mode: :block, bundle_refresh_interval: 0)
+        _out, err = capture_io do
+          assert_equal true, mw.apply_policy_bundle(rev5, sig5, pub_b64)
+          assert_equal false, mw.apply_policy_bundle(rev4, sig4, pub_b64)
+          assert_equal true, mw.apply_policy_bundle(rev6, sig6, pub_b64)
+        end
+        assert_equal 1, err.scan('doorgoose-guard:').size
+        assert_equal false, mw.inspect_request('GET', '/api/six/x', '')[:allowed]
+        assert_equal [], Dir.children(dir)
+        mw.shutdown(timeout: 0.5)
+      ensure
+        File.chmod(0o755, dir)
+      end
+    end
+  end
+
+  def test_wrong_signature_never_reads_or_writes_state_file
+    seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-state-badsig-006')
+    pub_b64 = [pub].pack('m0')
+    Dir.mktmpdir('dg-guard-ruby-badsig-') do |parent|
+      missing_dir = File.join(parent, 'never-created')
+      rev5, sig5 = signed_bundle(seed, revision: 5, workspace_id: 'ws_alpha', rules: [block_rule('vp5', '/api/five/*')])
+      wrong_sig = ["\x00" * 64].pack('m0')
+
+      mw = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                        workspace_id: 'ws_alpha', state_dir: missing_dir, mode: :block, bundle_refresh_interval: 0)
+      assert_equal false, mw.apply_policy_bundle(rev5, wrong_sig, pub_b64)
+      assert_equal false, Dir.exist?(missing_dir), 'wrong signature must not create state_dir'
+
+      # Also verify an existing state file is not modified or read on wrong signature
+      existing_dir = File.join(parent, 'existing')
+      FileUtils.mkdir_p(existing_dir)
+      mw2 = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                         workspace_id: 'ws_alpha', state_dir: existing_dir, mode: :block, bundle_refresh_interval: 0)
+      assert_equal true, mw2.apply_policy_bundle(rev5, sig5, pub_b64)
+      state_file = File.join(existing_dir, Dir.children(existing_dir).first)
+      before_content = File.read(state_file)
+      rev99, _sig99 = signed_bundle(seed, revision: 99, workspace_id: 'ws_alpha', rules: [block_rule('vp99', '/api/99/*')])
+      assert_equal false, mw2.apply_policy_bundle(rev99, wrong_sig, pub_b64)
+      assert_equal before_content, File.read(state_file)
+      mw.shutdown(timeout: 0.5)
+      mw2.shutdown(timeout: 0.5)
+    end
+  end
+
+  def test_concurrent_threads_keep_highest_revision_without_corruption
+    seed, pub = Ed25519TestSigner.keypair('doorgoose-ruby-state-threads-007')
+    pub_b64 = [pub].pack('m0')
+    Dir.mktmpdir('dg-guard-ruby-threads-') do |dir|
+      bundles = (1..20).map do |rev|
+        bytes, sig = signed_bundle(seed, revision: rev, workspace_id: 'ws_alpha', rules: [block_rule("vp#{rev}", "/api/r#{rev}/*")])
+        [rev, bytes, sig]
+      end
+
+      mw = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                        workspace_id: 'ws_alpha', state_dir: dir, mode: :block, bundle_refresh_interval: 0)
+      t1 = Thread.new do
+        bundles.each { |_rev, bytes, sig| mw.apply_policy_bundle(bytes, sig, pub_b64) }
+      end
+      t2 = Thread.new do
+        bundles.reverse_each { |_rev, bytes, sig| mw.apply_policy_bundle(bytes, sig, pub_b64) }
+      end
+      t1.join
+      t2.join
+      mw.shutdown(timeout: 0.5)
+
+      entries = Dir.children(dir)
+      assert_equal 1, entries.size
+      saved = JSON.parse(File.read(File.join(dir, entries.first)))
+      assert_equal 20, saved['revision']
+
+      mw_after = DoorgooseGuardMiddleware.new(->(_env) { [200, {}, ['ok']] }, service: 'orders-api', api_key: '',
+                                              workspace_id: 'ws_alpha', state_dir: dir, mode: :block, bundle_refresh_interval: 0)
+      rev19_bytes, rev19_sig = bundles[18][1], bundles[18][2]
+      assert_equal false, mw_after.apply_policy_bundle(rev19_bytes, rev19_sig, pub_b64)
+      mw_after.shutdown(timeout: 0.5)
+    end
   end
 end

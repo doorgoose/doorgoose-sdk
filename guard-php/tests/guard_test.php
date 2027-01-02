@@ -592,6 +592,300 @@ ROUTER;
         unlink($leftover);
     }
     rmdir($tmpDir);
+
+    // 7. Persisted rule set revision (state_dir / DOORGOOSE_GUARD_STATE_DIR)
+    $rmTree = static function (string $path) use (&$rmTree): void {
+        if (!file_exists($path) && !is_link($path)) {
+            return;
+        }
+        if (is_link($path) || !is_dir($path)) {
+            @unlink($path);
+            return;
+        }
+        @chmod($path, 0755);
+        $items = @scandir($path);
+        if (is_array($items)) {
+            foreach ($items as $item) {
+                if ($item === '.' || $item === '..') {
+                    continue;
+                }
+                $child = $path . DIRECTORY_SEPARATOR . $item;
+                if (is_dir($child) && !is_link($child)) {
+                    $rmTree($child);
+                } else {
+                    @chmod($child, 0600);
+                    @unlink($child);
+                }
+            }
+        }
+        @rmdir($path);
+    };
+    $listDir = static function (string $dir): array {
+        $items = scandir($dir);
+        if (!is_array($items)) {
+            return [];
+        }
+        return array_values(array_filter($items, static fn(string $name): bool => $name !== '.' && $name !== '..'));
+    };
+
+    $revRoot = sys_get_temp_dir() . '/dg-php-state-' . bin2hex(random_bytes(6));
+    mkdir($revRoot, 0700, true);
+    $revErrorLog = $revRoot . '/error.log';
+    ini_set('error_log', $revErrorLog);
+    $prevStateEnv = getenv('DOORGOOSE_GUARD_STATE_DIR');
+    putenv('DOORGOOSE_GUARD_STATE_DIR');
+
+    try {
+        $makeSigned = static function (
+            int $rev,
+            string $routeGlob,
+            ?string $workspaceId = 'ws_alpha',
+            string $publishedAt = '2027-01-02T00:00:00Z',
+            ?string $secKey = null
+        ) use ($signDoc, $bundleDoc, $vpatch, $sec1): array {
+            $doc = $bundleDoc([$vpatch('rev_' . $rev, $routeGlob)], $rev, $workspaceId);
+            $doc['publishedAt'] = $publishedAt;
+            return $signDoc($doc, $secKey ?? $sec1);
+        };
+
+        // 7a. Without state_dir or DOORGOOSE_GUARD_STATE_DIR, nothing changes and restart accepts older revisions
+        [$j5, $s5] = $makeSigned(5, '/api/rev7a/five/*');
+        [$j4, $s4] = $makeSigned(4, '/api/rev7a/four/*');
+        $noState1 = new Guard([
+            'service' => 'orders-php',
+            'key' => '',
+            'workspace_id' => 'ws_alpha',
+            'public_key' => $pub1B64,
+            'register_shutdown' => false,
+            'bundle_cache_path' => false,
+        ]);
+        assertTrue($noState1->applyPolicyBundle($j5, $s5, $pub1B64) === true, '7a: rev 5 must apply');
+        $noState2 = new Guard([
+            'service' => 'orders-php',
+            'key' => '',
+            'workspace_id' => 'ws_alpha',
+            'public_key' => $pub1B64,
+            'register_shutdown' => false,
+            'bundle_cache_path' => false,
+        ]);
+        assertTrue($noState2->applyPolicyBundle($j4, $s4, $pub1B64) === true, '7a: without state_dir restart accepts older rev');
+
+        // 7b. Wrong signature and wrong workspace must not read or write state_dir
+        $dirWrong = $revRoot . '/wrong';
+        mkdir($dirWrong, 0700, true);
+        [$jBeta, $sBeta] = $makeSigned(9, '/api/rev7b/beta/*', 'ws_beta');
+        $badSigB64 = base64_encode(str_repeat("\x00", 64));
+        $gWrong = new Guard([
+            'service' => 'orders-php',
+            'key' => 'dg_guard_secret_never_stored',
+            'workspace_id' => 'ws_alpha',
+            'public_key' => $pub1B64,
+            'state_dir' => $dirWrong,
+            'register_shutdown' => false,
+            'bundle_cache_path' => false,
+        ]);
+        assertTrue($gWrong->applyPolicyBundle($j5, $badSigB64, $pub1B64) === false, '7b: wrong signature must fail');
+        assertTrue($gWrong->applyPolicyBundle($j5 . ' ', $s5, $pub1B64) === false, '7b: tampered payload must fail');
+        assertTrue($gWrong->applyPolicyBundle($jBeta, $sBeta, $pub1B64) === false, '7b: other workspace must fail');
+        assertTrue(count($listDir($dirWrong)) === 0, '7b: wrong signature or workspace must write nothing');
+
+        // 7c. Older, equal, and newer revision across restarts + DOORGOOSE_GUARD_STATE_DIR + JS-compatible filename/fields
+        $dirOldNew = $revRoot . '/old-new';
+        mkdir($dirOldNew, 0700, true);
+        $feedBody = json_encode([
+            'payload' => base64_encode($j5),
+            'signature' => $s5,
+        ], JSON_THROW_ON_ERROR);
+        $gInit = new Guard([
+            'service' => 'orders-php',
+            'key' => 'dg_guard_secret_never_stored',
+            'workspace_id' => 'ws_alpha',
+            'public_key' => $pub1B64,
+            'state_dir' => $dirOldNew,
+            'register_shutdown' => false,
+            'bundle_cache_path' => false,
+            'bundle_fetcher' => $fixedFetcher(['status' => 200, 'headers' => ['ETag' => '"r5"'], 'body' => $feedBody]),
+        ]);
+        assertTrue($gInit->refreshBundle() === true, '7c: initial rev 5 via refreshBundle must apply');
+        $entries = $listDir($dirOldNew);
+        assertTrue(count($entries) === 1, '7c: expected one state file and no leftover temp files');
+        $expectedName = 'guard-revision-' . substr(hash('sha256', json_encode(['v1', 'ws_alpha', $pub1B64], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)), 0, 32) . '.json';
+        assertTrue($entries[0] === $expectedName, '7c: state file name must match JS guard format');
+        $statePath = $dirOldNew . DIRECTORY_SEPARATOR . $entries[0];
+        clearstatcache(true, $statePath);
+        assertTrue((fileperms($statePath) & 0777) === 0600, '7c: state file mode must be 0600');
+        $savedRaw = (string)file_get_contents($statePath);
+        assertTrue(!str_contains($savedRaw, 'dg_guard_secret_never_stored'), '7c: must not store secret key');
+        $savedJson = json_decode($savedRaw, true, 32, JSON_THROW_ON_ERROR);
+        assertTrue(($savedJson['version'] ?? null) === 1 && ($savedJson['revision'] ?? null) === 5, '7c: saved JSON must hold version 1 and revision 5');
+        assertTrue(isset($savedJson['publishedAtMs']) && is_int($savedJson['publishedAtMs']), '7c: saved JSON must hold publishedAtMs');
+
+        // Restart using DOORGOOSE_GUARD_STATE_DIR: refuse older rev 4, refuse bad sig without overwriting rev 5, accept equal rev 5 and newer rev 6
+        putenv('DOORGOOSE_GUARD_STATE_DIR=' . $dirOldNew);
+        try {
+            $gRestart = new Guard([
+                'service' => 'orders-php',
+                'key' => 'dg_guard_secret_never_stored',
+                'workspace_id' => 'ws_alpha',
+                'public_key' => $pub1B64,
+                'register_shutdown' => false,
+                'bundle_cache_path' => false,
+            ]);
+            assertTrue($gRestart->applyPolicyBundle($j4, $s4, $pub1B64) === false, '7c: restart must refuse older rev 4');
+            assertTrue($gRestart->inspectRequest('GET', '/api/rev7a/four/x', '')['allowed'] === true, '7c: refused rev 4 must not block');
+
+            [$j6, $s6] = $makeSigned(6, '/api/rev7a/six/*');
+            assertTrue($gRestart->applyPolicyBundle($j6, $badSigB64, $pub1B64) === false, '7c: wrong signature for rev 6 must fail');
+            assertTrue(json_decode((string)file_get_contents($statePath), true)['revision'] === 5, '7c: wrong signature must not change saved revision');
+
+            assertTrue($gRestart->applyPolicyBundle($j5, $s5, $pub1B64) === true, '7c: restart must accept equal rev 5');
+            assertTrue($gRestart->inspectRequest('GET', '/api/rev7a/five/x', '')['allowed'] === false, '7c: equal rev 5 rule must block');
+
+            assertTrue($gRestart->applyPolicyBundle($j6, $s6, $pub1B64) === true, '7c: restart must accept newer rev 6');
+            assertTrue($gRestart->inspectRequest('GET', '/api/rev7a/six/x', '')['allowed'] === false, '7c: newer rev 6 rule must block');
+            assertTrue($gRestart->inspectRequest('GET', '/api/rev7a/five/x', '')['allowed'] === true, '7c: replaced rev 5 rule must no longer block');
+            assertTrue(json_decode((string)file_get_contents($statePath), true)['revision'] === 6, '7c: saved revision must update to 6');
+        } finally {
+            putenv('DOORGOOSE_GUARD_STATE_DIR');
+        }
+
+        $gThird = new Guard([
+            'service' => 'orders-php',
+            'key' => '',
+            'workspace_id' => 'ws_alpha',
+            'public_key' => $pub1B64,
+            'state_dir' => $dirOldNew,
+            'register_shutdown' => false,
+            'bundle_cache_path' => false,
+        ]);
+        assertTrue($gThird->applyPolicyBundle($j5, $s5, $pub1B64) === false, '7c: next restart must refuse rev 5 after rev 6');
+        assertTrue($gThird->applyPolicyBundle($j6, $s6, $pub1B64) === true, '7c: next restart must accept equal rev 6');
+
+        // SPKI 44-byte public key normalizes to the same state file and respects publishedAt tie-breaker
+        $spkiPub1B64 = base64_encode("\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00" . sodium_crypto_sign_publickey($kp1));
+        [$j6NewerTs, $s6NewerTs] = $makeSigned(6, '/api/rev7a/six-newer/*', 'ws_alpha', '2027-01-02T00:00:10Z');
+        [$j6OlderTs, $s6OlderTs] = $makeSigned(6, '/api/rev7a/six-older/*', 'ws_alpha', '2027-01-01T23:59:59Z');
+        assertTrue($gThird->applyPolicyBundle($j6OlderTs, $s6OlderTs, $spkiPub1B64) === false, '7c: equal revision with older publishedAt must be refused');
+        assertTrue($gThird->applyPolicyBundle($j6NewerTs, $s6NewerTs, $spkiPub1B64) === true, '7c: equal revision with newer publishedAt and SPKI key must apply');
+        assertTrue(count($listDir($dirOldNew)) === 1, '7c: SPKI key must reuse the same state file');
+
+        // 7d. Two workspaces in one folder keep separate revisions across restarts
+        $dirTwoWs = $revRoot . '/two-ws';
+        mkdir($dirTwoWs, 0700, true);
+        [$jA10, $sA10] = $makeSigned(10, '/api/two/a10/*', 'ws_alpha');
+        [$jA9, $sA9] = $makeSigned(9, '/api/two/a9/*', 'ws_alpha');
+        [$jB2, $sB2] = $makeSigned(2, '/api/two/b2/*', 'ws_beta');
+        [$jB1, $sB1] = $makeSigned(1, '/api/two/b1/*', 'ws_beta');
+
+        $gA1 = new Guard(['service' => 'orders', 'key' => '', 'workspace_id' => 'ws_alpha', 'state_dir' => $dirTwoWs, 'register_shutdown' => false, 'bundle_cache_path' => false]);
+        $gB1 = new Guard(['service' => 'billing', 'key' => '', 'workspace_id' => 'ws_beta', 'state_dir' => $dirTwoWs, 'register_shutdown' => false, 'bundle_cache_path' => false]);
+        assertTrue($gA1->applyPolicyBundle($jA10, $sA10, $pub1B64) === true, '7d: alpha rev 10 must apply');
+        assertTrue($gB1->applyPolicyBundle($jB2, $sB2, $pub1B64) === true, '7d: beta rev 2 must apply');
+        $twoFiles = $listDir($dirTwoWs);
+        assertTrue(count($twoFiles) === 2, '7d: each workspace must have its own state file');
+
+        $gA2 = new Guard(['service' => 'orders', 'key' => '', 'workspace_id' => 'ws_alpha', 'state_dir' => $dirTwoWs, 'register_shutdown' => false, 'bundle_cache_path' => false]);
+        $gB2 = new Guard(['service' => 'billing', 'key' => '', 'workspace_id' => 'ws_beta', 'state_dir' => $dirTwoWs, 'register_shutdown' => false, 'bundle_cache_path' => false]);
+        assertTrue($gA2->applyPolicyBundle($jA9, $sA9, $pub1B64) === false, '7d: alpha restart must refuse rev 9');
+        assertTrue($gA2->applyPolicyBundle($jA10, $sA10, $pub1B64) === true, '7d: alpha restart must accept rev 10');
+        assertTrue($gB2->applyPolicyBundle($jB1, $sB1, $pub1B64) === false, '7d: beta restart must refuse rev 1');
+        assertTrue($gB2->applyPolicyBundle($jB2, $sB2, $pub1B64) === true, '7d: beta restart must accept rev 2');
+
+        // 7e. Broken, unreadable, and symlink state files warn once, count as no memory, and keep working
+        $dirBroken = $revRoot . '/broken';
+        mkdir($dirBroken, 0700, true);
+        [$j3, $s3] = $makeSigned(3, '/api/broken/three/*');
+        [$j2, $s2] = $makeSigned(2, '/api/broken/two/*');
+        $gBrk1 = new Guard(['service' => 'orders', 'key' => '', 'workspace_id' => 'ws_alpha', 'state_dir' => $dirBroken, 'register_shutdown' => false, 'bundle_cache_path' => false]);
+        assertTrue($gBrk1->applyPolicyBundle($j5, $s5, $pub1B64) === true, '7e: initial rev 5 must apply');
+        $brkFile = $dirBroken . DIRECTORY_SEPARATOR . $listDir($dirBroken)[0];
+
+        file_put_contents($brkFile, '{not-valid-json');
+        file_put_contents($revErrorLog, '');
+        $gBrk2 = new Guard(['service' => 'orders', 'key' => '', 'workspace_id' => 'ws_alpha', 'state_dir' => $dirBroken, 'register_shutdown' => false, 'bundle_cache_path' => false]);
+        assertTrue($gBrk2->applyPolicyBundle($j3, $s3, $pub1B64) === true, '7e: broken file must allow rev 3');
+        assertTrue($gBrk2->applyPolicyBundle($j2, $s2, $pub1B64) === false, '7e: in-memory rev 3 must still refuse rev 2');
+        $brkWarns = substr_count((string)@file_get_contents($revErrorLog), 'ignoring broken revision file');
+        assertTrue($brkWarns === 1, '7e: broken file must emit exactly one warning, got ' . $brkWarns);
+        assertTrue(json_decode((string)file_get_contents($brkFile), true)['revision'] === 3, '7e: broken file must be repaired to rev 3');
+
+        // Symlink must never be followed or overwrite its target
+        $outsideTarget = $revRoot . '/outside-target.json';
+        file_put_contents($outsideTarget, json_encode(['version' => 1, 'revision' => 99]) . "\n");
+        @unlink($brkFile);
+        if (@symlink($outsideTarget, $brkFile)) {
+            file_put_contents($revErrorLog, '');
+            $gSym = new Guard(['service' => 'orders', 'key' => '', 'workspace_id' => 'ws_alpha', 'state_dir' => $dirBroken, 'register_shutdown' => false, 'bundle_cache_path' => false]);
+            assertTrue($gSym->applyPolicyBundle($j2, $s2, $pub1B64) === true, '7e: symlink must not be followed to refuse rev 2');
+            assertTrue(json_decode((string)file_get_contents($outsideTarget), true)['revision'] === 99, '7e: symlink target must remain untouched');
+            assertTrue(!is_link($brkFile) && is_file($brkFile), '7e: state path must become a regular file');
+            assertTrue(substr_count((string)@file_get_contents($revErrorLog), 'ignoring broken revision file') === 1, '7e: symlink must warn once');
+        }
+
+        if (function_exists('posix_geteuid') && posix_geteuid() !== 0) {
+            chmod($brkFile, 0000);
+            file_put_contents($revErrorLog, '');
+            $gUnreadable = new Guard(['service' => 'orders', 'key' => '', 'workspace_id' => 'ws_alpha', 'state_dir' => $dirBroken, 'register_shutdown' => false, 'bundle_cache_path' => false]);
+            assertTrue($gUnreadable->applyPolicyBundle($j2, $s2, $pub1B64) === true, '7e: unreadable file must count as no memory');
+            assertTrue(substr_count((string)@file_get_contents($revErrorLog), 'could not read revision file') === 1, '7e: unreadable file must warn once');
+            clearstatcache(true, $brkFile);
+            assertTrue((fileperms($brkFile) & 0777) === 0600, '7e: replaced file must have mode 0600');
+            assertTrue(json_decode((string)file_get_contents($brkFile), true)['revision'] === 2, '7e: unreadable file must be replaced atomically');
+
+            // 7f. Unwritable folder warns once, never stops the app, and enforces rules in memory
+            $dirRo = $revRoot . '/readonly';
+            mkdir($dirRo, 0700, true);
+            chmod($dirRo, 0555);
+            file_put_contents($revErrorLog, '');
+            $gRo = new Guard(['service' => 'orders', 'key' => '', 'workspace_id' => 'ws_alpha', 'state_dir' => $dirRo, 'register_shutdown' => false, 'bundle_cache_path' => false]);
+            assertTrue($gRo->applyPolicyBundle($j5, $s5, $pub1B64) === true, '7f: unwritable folder must still apply rev 5 in memory');
+            assertTrue($gRo->inspectRequest('GET', '/api/rev7a/five/x', '')['allowed'] === false, '7f: rev 5 must block in memory');
+            assertTrue($gRo->applyPolicyBundle($j6, $s6, $pub1B64) === true, '7f: unwritable folder must still apply rev 6 in memory');
+            assertTrue($gRo->applyPolicyBundle($j4, $s4, $pub1B64) === false, '7f: unwritable folder must still refuse older rev 4 in memory');
+            $roWarns = substr_count((string)@file_get_contents($revErrorLog), 'could not write revision file');
+            assertTrue($roWarns === 1, '7f: unwritable folder must warn exactly once, got ' . $roWarns);
+            chmod($dirRo, 0755);
+        }
+
+        // 7g. Concurrent workers sharing state_dir stay consistent and keep the highest revision
+        $dirRace = $revRoot . '/race';
+        mkdir($dirRace, 0700, true);
+        $workerScript = $revRoot . '/worker.php';
+        $guardSrc = realpath(__DIR__ . '/../src/Guard.php');
+        $workerCode = <<<'PHP'
+<?php
+require_once $argv[1];
+$g = new Doorgoose\Guard\Guard([
+    'service' => 'orders',
+    'key' => '',
+    'workspace_id' => 'ws_alpha',
+    'state_dir' => $argv[2],
+    'register_shutdown' => false,
+    'bundle_cache_path' => false,
+]);
+$payload = base64_decode($argv[3], true);
+$g->applyPolicyBundle($payload, $argv[4], $argv[5]);
+PHP;
+        file_put_contents($workerScript, $workerCode);
+        [$j12, $s12] = $makeSigned(12, '/api/race/12/*');
+        [$j11, $s11] = $makeSigned(11, '/api/race/11/*');
+        $p1 = proc_open([PHP_BINARY, $workerScript, (string)$guardSrc, $dirRace, base64_encode($j12), $s12, $pub1B64], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes1);
+        $p2 = proc_open([PHP_BINARY, $workerScript, (string)$guardSrc, $dirRace, base64_encode($j11), $s11, $pub1B64], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes2);
+        assertTrue(is_resource($p1) && is_resource($p2), '7g: concurrent workers must start');
+        assertTrue(proc_close($p1) === 0 && proc_close($p2) === 0, '7g: concurrent workers must exit 0');
+        $raceFiles = $listDir($dirRace);
+        assertTrue(count($raceFiles) === 1, '7g: concurrent workers must leave exactly one state file');
+        $raceJson = json_decode((string)file_get_contents($dirRace . DIRECTORY_SEPARATOR . $raceFiles[0]), true, 32, JSON_THROW_ON_ERROR);
+        assertTrue(($raceJson['revision'] ?? null) === 12, '7g: concurrent workers must preserve highest revision 12');
+    } finally {
+        if ($prevStateEnv === false) {
+            putenv('DOORGOOSE_GUARD_STATE_DIR');
+        } else {
+            putenv('DOORGOOSE_GUARD_STATE_DIR=' . $prevStateEnv);
+        }
+        ini_restore('error_log');
+        $rmTree($revRoot);
+    }
 }
 
 echo "Doorgoose Guard PHP tests PASSED\n";

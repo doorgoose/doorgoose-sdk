@@ -7,7 +7,10 @@ import java.io.PrintStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
@@ -17,8 +20,11 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -65,6 +71,61 @@ public final class DoorgooseGuardTest {
         }
         return toJsonString(String.valueOf(v));
     }
+    /** Runs guard-path-cases.json: one signed rule per group, each case through inspectRequest(RequestContext). */
+    @SuppressWarnings("unchecked")
+    private static void runPathCaseFile(KeyPair kp, String rawPubB64) throws Exception {
+        Path casesPath = Path.of("..", "guard-path-cases.json");
+        if (!Files.exists(casesPath)) {
+            casesPath = Path.of("packages", "guard-path-cases.json");
+        }
+        String raw = Files.readString(casesPath, StandardCharsets.UTF_8);
+        Map<String, Object> doc = (Map<String, Object>) DoorgooseGuard.JsonReader.parse(raw);
+        List<Object> groups = (List<Object>) doc.get("groups");
+        if (groups == null || groups.isEmpty()) {
+            throw new AssertionError("Expected non-empty guard-path-cases.json");
+        }
+        Signature signer = Signature.getInstance("Ed25519");
+        List<String> wrong = new java.util.ArrayList<>();
+        for (Object gItem : groups) {
+            Map<String, Object> group = (Map<String, Object>) gItem;
+            String groupName = String.valueOf(group.get("name"));
+            Map<String, Object> rule = (Map<String, Object>) group.get("rule");
+            Map<String, Object> vp = new java.util.LinkedHashMap<>();
+            vp.put("patchId", "vp_case");
+            vp.put("service", "*");
+            vp.put("method", "*");
+            vp.put("mode", "block");
+            vp.put("routeGlob", rule.get("routeGlob"));
+            vp.put("target", rule.get("target"));
+            vp.put("pattern", rule.get("pattern"));
+            String bundleJson = "{\"bundleVersion\":\"path-cases#1\",\"revision\":9001,\"virtualPatches\":"
+                + encodeValue(List.of(vp)) + ",\"aiMcpGuardrails\":{\"reversibleTokenization\":false}}";
+            byte[] bundleBytes = bundleJson.getBytes(StandardCharsets.UTF_8);
+            signer.initSign(kp.getPrivate());
+            signer.update(bundleBytes);
+            String sigB64 = Base64.getEncoder().encodeToString(signer.sign());
+            try (var guard = new DoorgooseGuard(new DoorgooseGuard.Config().service("web-api").key("").mode("block"))) {
+                if (!guard.applyPolicyBundle(bundleBytes, sigB64, rawPubB64)) {
+                    throw new AssertionError("Failed to apply bundle for group " + groupName);
+                }
+                for (Object cItem : (List<Object>) group.get("cases")) {
+                    Map<String, Object> c = (Map<String, Object>) cItem;
+                    String method = String.valueOf(c.get("method"));
+                    String path = String.valueOf(c.get("path"));
+                    String body = c.get("body") instanceof String b ? b : "";
+                    boolean want = Boolean.TRUE.equals(c.get("blocked"));
+                    boolean got = guard.inspectRequest(new DoorgooseGuard.RequestContext(method, path, "", "", body)).blocked();
+                    if (got != want) {
+                        wrong.add(groupName + " | " + method + " " + path + " | body=" + body + " | want blocked=" + want + ", got " + got);
+                    }
+                }
+            }
+        }
+        if (!wrong.isEmpty()) {
+            throw new AssertionError("Wrong answers in guard-path-cases.json (" + wrong.size() + "):\n" + String.join("\n", wrong));
+        }
+    }
+
 
     @SuppressWarnings("unchecked")
     private static void runSharedCases(KeyPair kp, String rawPubB64) throws Exception {
@@ -390,7 +451,32 @@ public final class DoorgooseGuardTest {
         require(got == want, "Expected status " + want + " for " + path + " but got " + got + " " + d);
     }
 
+    private static void runHoleTests() throws Exception {
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        String pub = rawPubOf(kp);
+        String bodyRule = "{\"patchId\":\"hb1\",\"service\":\"*\",\"method\":\"POST\",\"mode\":\"block\","
+            + "\"routeGlob\":\"/api/*\",\"target\":\"body\",\"pattern\":\"EVIL_PAYLOAD_MARK\",\"responseStatus\":403}";
+        try (var g = new DoorgooseGuard(hardeningConfig("holes-java", pub, null))) {
+            byte[] b = bundleJson(null, 1, bodyRule + "," + routePatch("hp1", "/api/x/*", 403));
+            require(g.applyPolicyBundle(b, signB64(kp, b), pub), "hole test bundle refused");
+            String filler = "a".repeat(20 * 1024);
+            var attack = g.inspectRequest(new DoorgooseGuard.RequestContext("POST", "/api/save", "", "", filler + "EVIL_PAYLOAD_MARK"));
+            require(attack.blocked() && "vpatch".equals(attack.category()), "body rule missed attack after 20 KB filler: " + attack);
+            var ordinary = g.inspectRequest(new DoorgooseGuard.RequestContext("POST", "/api/save", "", "", "{\"name\":\"hello\"}"));
+            require(!ordinary.blocked(), "ordinary request blocked: " + ordinary);
+            expectStatus(g, "/api/x/../x/y", 403);
+            expectStatus(g, "/api//x/y", 403);
+            expectStatus(g, "/api/%2e/x/y", 403);
+            expectStatus(g, "/api/x%2Fy", 403);
+            expectStatus(g, "/api/x%2fy", 403);
+            expectStatus(g, "/api/x%252Fy", 403);
+            expectStatus(g, "/api/x/y", 403);
+            expectStatus(g, "/api/other/y", 200);
+        }
+    }
+
     private static void runHardeningTests() throws Exception {
+        runHoleTests();
         KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         String pub = rawPubOf(kp);
 
@@ -518,7 +604,505 @@ public final class DoorgooseGuardTest {
         System.out.println("DoorgooseGuardTest hardening PASSED");
     }
 
+    private static List<Path> listDir(Path dir) throws Exception {
+        try (var stream = Files.list(dir)) {
+            return stream.toList();
+        }
+    }
+
+    private static void runPathCleaningTests() {
+        // A scheme and host are stripped only at the very start of a path
+        require("/admin".equals(DoorgooseGuard.cleanRulePath("https://h/admin")), "Leading scheme://host must be stripped");
+        require("/proxy/https:/h/admin".equals(DoorgooseGuard.cleanRulePath("/proxy/https://h/admin")),
+            "Mid-path scheme://host must be kept, got " + DoorgooseGuard.cleanRulePath("/proxy/https://h/admin"));
+        require("/files/proxy/http:/a".equals(DoorgooseGuard.cleanRulePath("/files//proxy/http://a")),
+            "Mid-path scheme://host must be kept, got " + DoorgooseGuard.cleanRulePath("/files//proxy/http://a"));
+    }
+
+    private static void runRouteFormTests() throws Exception {
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        String pub = rawPubOf(kp);
+        try (var g = new DoorgooseGuard(hardeningConfig("route-forms-java", pub, null))) {
+            byte[] b = bundleJson(null, 1, routePatch("hx5", "/api/admin/export", 403));
+            require(g.applyPolicyBundle(b, signB64(kp, b), pub), "route form test bundle refused");
+            expectStatus(g, "/api/admin/export", 403);
+            expectStatus(g, "/api/admin/export/", 403);
+            expectStatus(g, "/api/admin;x/export", 403);
+            expectStatus(g, "/api/admin;x/export/", 403);
+            expectStatus(g, "/api/admin/exports", 200);
+            expectStatus(g, "/api/other", 200);
+        }
+    }
+
+    private static void runCutTests() throws Exception {
+        require("/api/admin".equals(DoorgooseGuard.cleanRulePath("/api/a%3F/../admin")),
+            "Decoded %3F must not cut the path, got " + DoorgooseGuard.cleanRulePath("/api/a%3F/../admin"));
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        String pub = rawPubOf(kp);
+        try (var g = new DoorgooseGuard(hardeningConfig("cut-java", pub, null))) {
+            byte[] b = bundleJson(null, 1, routePatch("hc1", "/api/admin", 403)
+                + "," + routePatch("hc2", "/api/q", 403) + "," + routePatch("hc3", "/admin*", 403));
+            require(g.applyPolicyBundle(b, signB64(kp, b), pub), "cut test bundle refused");
+            var hit = g.inspectRequest(new DoorgooseGuard.RequestContext("GET", "/api/a%3F/../admin", "", "", ""));
+            require(hit.blocked() && "vpatch".equals(hit.category()), "rule /api/admin must block /api/a%3F/../admin: " + hit);
+            var miss1 = g.inspectRequest(new DoorgooseGuard.RequestContext("GET", "/api/q%3F/other", "", "", ""));
+            require(!(miss1.blocked() && "vpatch".equals(miss1.category())), "rule /api/q must not block /api/q%3F/other: " + miss1);
+            var miss2 = g.inspectRequest(new DoorgooseGuard.RequestContext("GET", "/x%20/admin/page", "", "", ""));
+            require(!(miss2.blocked() && "vpatch".equals(miss2.category())), "rule /admin* must not block /x%20/admin/page: " + miss2);
+        }
+    }
+
+    private static void runAllocationTest() throws Exception {
+        var bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        if (!(bean instanceof com.sun.management.ThreadMXBean)) {
+            System.out.println("allocation check skipped: JVM has no com.sun.management.ThreadMXBean");
+            return;
+        }
+        com.sun.management.ThreadMXBean sunBean = (com.sun.management.ThreadMXBean) bean;
+        if (!sunBean.isThreadAllocatedMemorySupported()) {
+            System.out.println("allocation check skipped: thread allocation not supported");
+            return;
+        }
+        if (!sunBean.isThreadAllocatedMemoryEnabled()) {
+            sunBean.setThreadAllocatedMemoryEnabled(true);
+        }
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        String pub = rawPubOf(kp);
+        String bodyRule = "{\"patchId\":\"ha9\",\"service\":\"*\",\"method\":\"POST\",\"mode\":\"block\","
+            + "\"routeGlob\":\"/api/*\",\"target\":\"body\",\"pattern\":\"EVIL_PAYLOAD_MARK\",\"responseStatus\":403}";
+        try (var g = new DoorgooseGuard(hardeningConfig("alloc-java", pub, null))) {
+            byte[] b = bundleJson(null, 1, bodyRule);
+            require(g.applyPolicyBundle(b, signB64(kp, b), pub), "allocation test bundle refused");
+            // Lowercase only, no % and no +: the body must not be copied for decoding or joining
+            var ctx = new DoorgooseGuard.RequestContext("POST", "/api/save", "", "", "a".repeat(900 * 1024));
+            g.inspectRequest(ctx);
+            long tid = Thread.currentThread().getId();
+            long before = sunBean.getThreadAllocatedBytes(tid);
+            var d = g.inspectRequest(ctx);
+            long used = sunBean.getThreadAllocatedBytes(tid) - before;
+            require(!d.blocked(), "ordinary 900 KB body blocked: " + d);
+            require(used < 900L * 1024, "900 KB body with no % or + allocated " + used + " bytes, limit " + (900 * 1024));
+        }
+    }
+
+    private static void deleteTree(Path dir) {
+        if (dir == null || !Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) return;
+        try {
+            if (Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwxr-xr-x"));
+                } catch (Exception ignored) {}
+                for (Path child : listDir(dir)) {
+                    deleteTree(child);
+                }
+            }
+            Files.deleteIfExists(dir);
+        } catch (Exception ignored) {}
+    }
+
+    private static void assertMode0600(Path file) throws Exception {
+        Set<PosixFilePermission> perms = Files.getPosixFilePermissions(file, LinkOption.NOFOLLOW_LINKS);
+        Set<PosixFilePermission> want = PosixFilePermissions.fromString("rw-------");
+        require(want.equals(perms), "Expected mode 0600 on " + file + " but got " + PosixFilePermissions.toString(perms));
+    }
+
+    private static int runEnvChildMode(String[] args) throws Exception {
+        String pub = args[1];
+        byte[] rev4 = Base64.getDecoder().decode(args[2]);
+        String rev4Sig = args[3];
+        byte[] rev5 = Base64.getDecoder().decode(args[4]);
+        String rev5Sig = args[5];
+        try (var g = new DoorgooseGuard(hardeningConfig("env-child", pub, null).workspaceId("ws_alpha"))) {
+            if (g.applyPolicyBundle(rev4, rev4Sig, pub)) {
+                System.err.println("child unexpectedly accepted rev 4");
+                return 2;
+            }
+            if (!g.applyPolicyBundle(rev5, rev5Sig, pub)) {
+                System.err.println("child unexpectedly refused equal rev 5");
+                return 3;
+            }
+            return 0;
+        }
+    }
+
+    private static void runRevisionPersistenceTests() throws Exception {
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        String pub = rawPubOf(kp);
+        String spkiPub = Base64.getEncoder().encodeToString(kp.getPublic().getEncoded());
+
+        // 1. Without stateDir nothing changes and restart accepts older revisions
+        byte[] wsRev5 = bundleJson("ws_alpha", 5, routePatch("r5", "/api/five/*", 403));
+        byte[] wsRev4 = bundleJson("ws_alpha", 4, routePatch("r4", "/api/four/*", 403));
+        String wsRev5Sig = signB64(kp, wsRev5);
+        String wsRev4Sig = signB64(kp, wsRev4);
+        try (var g1 = new DoorgooseGuard(hardeningConfig("no-state-1", pub, null).workspaceId("ws_alpha"))) {
+            require(g1.applyPolicyBundle(wsRev5, wsRev5Sig, pub), "g1 should accept rev 5");
+        }
+        try (var g2 = new DoorgooseGuard(hardeningConfig("no-state-2", pub, null).workspaceId("ws_alpha"))) {
+            require(g2.applyPolicyBundle(wsRev4, wsRev4Sig, pub), "without stateDir restart should accept rev 4");
+            expectStatus(g2, "/api/four/x", 403);
+        }
+
+        // 2. Wrong signature and mismatched workspace must not read or write anything
+        Path wrongSigDir = Files.createTempDirectory("dg-java-rev-wrongsig-");
+        try {
+            String wrongSig = Base64.getEncoder().encodeToString(new byte[64]);
+            byte[] wsBeta = bundleJson("ws_beta", 9, routePatch("rb9", "/api/beta/*", 403));
+            try (var g = new DoorgooseGuard(hardeningConfig("wrong-sig", pub, null).workspaceId("ws_alpha").stateDir(wrongSigDir.toString()))) {
+                require(!g.applyPolicyBundle(wsRev5, wrongSig, pub), "wrong signature must be refused");
+                require(!g.applyPolicyBundle("{\"tampered\":true}".getBytes(StandardCharsets.UTF_8), wsRev5Sig, pub),
+                    "tampered payload must be refused");
+                require(!g.applyPolicyBundle(wsBeta, signB64(kp, wsBeta), pub), "other workspace must be refused");
+                require(listDir(wrongSigDir).isEmpty(), "wrong signature or wrong workspace must not write any file");
+
+                // Save rev 5, then wrong signature for rev 6 leaves rev 5 intact
+                require(g.applyPolicyBundle(wsRev5, wsRev5Sig, pub), "valid rev 5 should be accepted");
+                byte[] wsRev6 = bundleJson("ws_alpha", 6, routePatch("r6", "/api/six/*", 403));
+                require(!g.applyPolicyBundle(wsRev6, wrongSig, pub), "wrong signature rev 6 must be refused");
+            }
+            List<Path> entries = listDir(wrongSigDir);
+            require(entries.size() == 1, "expected 1 state file, got " + entries.size());
+            assertMode0600(entries.get(0));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> saved = (Map<String, Object>) DoorgooseGuard.JsonReader.parse(
+                Files.readString(entries.get(0), StandardCharsets.UTF_8)
+            );
+            require(Long.valueOf(5L).equals(saved.get("revision")), "expected revision 5 preserved, got " + saved);
+        } finally {
+            deleteTree(wrongSigDir);
+        }
+
+        // 3. Restart refuses older revision, accepts equal and newer, works with SPKI/raw key and DOORGOOSE_GUARD_STATE_DIR
+        Path restartDir = Files.createTempDirectory("dg-java-rev-restart-");
+        try {
+            byte[] wsRev6 = bundleJson("ws_alpha", 6, routePatch("r6", "/api/six/*", 403));
+            String wsRev6Sig = signB64(kp, wsRev6);
+            String secretKey = "dg_guard_secret_never_stored";
+
+            try (var g1 = new DoorgooseGuard(new DoorgooseGuard.Config()
+                .service("orders-api")
+                .key(secretKey)
+                .workspaceId("ws_alpha")
+                .publicKey(pub)
+                .stateDir(restartDir.toString())
+                .flushIntervalMs(0L)
+                .heartbeatIntervalMs(0L)
+                .bundleRefreshIntervalMs(0L))) {
+                require(g1.applyPolicyBundle(wsRev5, wsRev5Sig, pub), "rev 5 should apply");
+            }
+
+            List<Path> entries = listDir(restartDir);
+            require(entries.size() == 1, "expected 1 state file and no temp files");
+            Path stateFile = entries.get(0);
+            String expectedName = DoorgooseGuard.stateFileName("ws_alpha", pub);
+            require("guard-revision-bf6502e57b6569b98cbe61245d5964a5.json".equals(
+                DoorgooseGuard.stateFileName("ws_alpha", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")),
+                "stateFileName must match JS guard SHA-256 naming");
+            require(expectedName.equals(stateFile.getFileName().toString()),
+                "expected filename " + expectedName + ", got " + stateFile.getFileName());
+            require(expectedName.equals(DoorgooseGuard.stateFileName("ws_alpha", DoorgooseGuard.normalizePublicKeyB64(spkiPub))),
+                "raw and SPKI public keys must share one state file name");
+            assertMode0600(stateFile);
+            String stateText = Files.readString(stateFile, StandardCharsets.UTF_8);
+            require(!stateText.contains(secretKey), "state file must never store secret key");
+
+            // Child process reading DOORGOOSE_GUARD_STATE_DIR from env refuses rev 4 and accepts rev 5
+            String javaBin = ProcessHandle.current().info().command().orElse("java");
+            String cp = System.getProperty("java.class.path");
+            ProcessBuilder pb = new ProcessBuilder(
+                javaBin,
+                "-cp",
+                cp,
+                DoorgooseGuardTest.class.getName(),
+                "--env-state-child",
+                pub,
+                Base64.getEncoder().encodeToString(wsRev4),
+                wsRev4Sig,
+                Base64.getEncoder().encodeToString(wsRev5),
+                wsRev5Sig
+            );
+            pb.environment().put("DOORGOOSE_GUARD_STATE_DIR", restartDir.toString());
+            pb.inheritIO();
+            Process child = pb.start();
+            require(child.waitFor() == 0, "DOORGOOSE_GUARD_STATE_DIR child process check failed");
+
+            // Same process restart: equal rev 5 accepted, newer rev 6 accepted, then restart refuses rev 5
+            try (var g2 = new DoorgooseGuard(hardeningConfig("restart-2", spkiPub, null)
+                .workspaceId("ws_alpha")
+                .stateDir(restartDir.toString()))) {
+                require(!g2.applyPolicyBundle(wsRev4, wsRev4Sig, spkiPub), "rev 4 must be refused after restart");
+                expectStatus(g2, "/api/four/x", 200);
+                require(g2.applyPolicyBundle(wsRev5, wsRev5Sig, spkiPub), "equal rev 5 must be accepted after restart");
+                expectStatus(g2, "/api/five/x", 403);
+                require(g2.applyPolicyBundle(wsRev6, wsRev6Sig, spkiPub), "newer rev 6 must be accepted");
+                expectStatus(g2, "/api/six/x", 403);
+                expectStatus(g2, "/api/five/x", 200);
+            }
+            try (var g3 = new DoorgooseGuard(hardeningConfig("restart-3", pub, null)
+                .workspaceId("ws_alpha")
+                .stateDir(restartDir.toString()))) {
+                require(!g3.applyPolicyBundle(wsRev5, wsRev5Sig, pub), "rev 5 must be refused after rev 6");
+                require(g3.applyPolicyBundle(wsRev6, wsRev6Sig, pub), "rev 6 must be accepted");
+            }
+        } finally {
+            deleteTree(restartDir);
+        }
+
+        // 4. Two workspaces in one folder keep separate revisions across restarts
+        Path twoWsDir = Files.createTempDirectory("dg-java-rev-twows-");
+        try {
+            byte[] a10 = bundleJson("ws_alpha", 10, routePatch("a10", "/api/a10/*", 403));
+            byte[] a9 = bundleJson("ws_alpha", 9, routePatch("a9", "/api/a9/*", 403));
+            byte[] b2 = bundleJson("ws_beta", 2, routePatch("b2", "/api/b2/*", 403));
+            byte[] b1 = bundleJson("ws_beta", 1, routePatch("b1", "/api/b1/*", 403));
+
+            try (var ga1 = new DoorgooseGuard(hardeningConfig("ws-a1", pub, null).workspaceId("ws_alpha").stateDir(twoWsDir.toString()));
+                 var gb1 = new DoorgooseGuard(hardeningConfig("ws-b1", pub, null).workspaceId("ws_beta").stateDir(twoWsDir.toString()))) {
+                require(ga1.applyPolicyBundle(a10, signB64(kp, a10), pub), "alpha rev 10 should apply");
+                require(gb1.applyPolicyBundle(b2, signB64(kp, b2), pub), "beta rev 2 should apply");
+            }
+            List<Path> files = listDir(twoWsDir);
+            require(files.size() == 2, "each workspace must have its own state file");
+            for (Path f : files) assertMode0600(f);
+
+            try (var ga2 = new DoorgooseGuard(hardeningConfig("ws-a2", pub, null).workspaceId("ws_alpha").stateDir(twoWsDir.toString()));
+                 var gb2 = new DoorgooseGuard(hardeningConfig("ws-b2", pub, null).workspaceId("ws_beta").stateDir(twoWsDir.toString()))) {
+                require(!ga2.applyPolicyBundle(a9, signB64(kp, a9), pub), "alpha rev 9 must be refused");
+                require(ga2.applyPolicyBundle(a10, signB64(kp, a10), pub), "alpha rev 10 must be accepted");
+                require(!gb2.applyPolicyBundle(b1, signB64(kp, b1), pub), "beta rev 1 must be refused");
+                require(gb2.applyPolicyBundle(b2, signB64(kp, b2), pub), "beta rev 2 must be accepted");
+            }
+        } finally {
+            deleteTree(twoWsDir);
+        }
+
+        // 5. Broken file, unreadable file, and symlink target are ignored with one warning and never block newer rules
+        Path brokenDir = Files.createTempDirectory("dg-java-rev-broken-");
+        Path outsideDir = Files.createTempDirectory("dg-java-rev-outside-");
+        PrintStream realErr = System.err;
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        try {
+            byte[] rev3 = bundleJson("ws_alpha", 3, routePatch("r3", "/api/three/*", 403));
+            byte[] rev2 = bundleJson("ws_alpha", 2, routePatch("r2", "/api/two/*", 403));
+            String rev3Sig = signB64(kp, rev3);
+            String rev2Sig = signB64(kp, rev2);
+
+            try (var g1 = new DoorgooseGuard(hardeningConfig("b1", pub, null).workspaceId("ws_alpha").stateDir(brokenDir.toString()))) {
+                require(g1.applyPolicyBundle(wsRev5, wsRev5Sig, pub), "rev 5 should apply");
+            }
+            Path stateFile = listDir(brokenDir).get(0);
+            Files.writeString(stateFile, "{not-valid-json", StandardCharsets.UTF_8);
+
+            System.setErr(new PrintStream(errBuf, true, StandardCharsets.UTF_8));
+            try (var g2 = new DoorgooseGuard(hardeningConfig("b2", pub, null).workspaceId("ws_alpha").stateDir(brokenDir.toString()))) {
+                require(g2.applyPolicyBundle(rev3, rev3Sig, pub), "broken file counts as no saved state");
+                require(!g2.applyPolicyBundle(rev2, rev2Sig, pub), "rev 2 must be refused after rev 3");
+                expectStatus(g2, "/api/three/x", 403);
+            }
+            System.setErr(realErr);
+            String brokenErr = errBuf.toString(StandardCharsets.UTF_8);
+            int brokenWarns = brokenErr.split("revision file", -1).length - 1;
+            require(brokenWarns == 1, "broken file must emit exactly 1 warning, got " + brokenWarns + ": " + brokenErr);
+            assertMode0600(stateFile);
+
+            // Unreadable file (0000) warns once and is replaced atomically
+            errBuf.reset();
+            Files.setPosixFilePermissions(stateFile, Set.of());
+            System.setErr(new PrintStream(errBuf, true, StandardCharsets.UTF_8));
+            try (var g3 = new DoorgooseGuard(hardeningConfig("b3", pub, null).workspaceId("ws_alpha").stateDir(brokenDir.toString()))) {
+                require(g3.applyPolicyBundle(rev2, rev2Sig, pub), "unreadable file counts as no saved state");
+            }
+            System.setErr(realErr);
+            int unreadWarns = errBuf.toString(StandardCharsets.UTF_8).split("revision file", -1).length - 1;
+            require(unreadWarns == 1, "unreadable file must emit exactly 1 warning, got " + unreadWarns);
+            assertMode0600(stateFile);
+
+            // Symlink in place of state file is never followed and target is untouched
+            Path outsideFile = outsideDir.resolve("sentinel.json");
+            String sentinelContent = "{\"version\":1,\"revision\":999}\n";
+            Files.writeString(outsideFile, sentinelContent, StandardCharsets.UTF_8);
+            Files.delete(stateFile);
+            Files.createSymbolicLink(stateFile, outsideFile);
+            errBuf.reset();
+            System.setErr(new PrintStream(errBuf, true, StandardCharsets.UTF_8));
+            try (var g4 = new DoorgooseGuard(hardeningConfig("b4", pub, null).workspaceId("ws_alpha").stateDir(brokenDir.toString()))) {
+                require(g4.applyPolicyBundle(rev2, rev2Sig, pub), "symlinked state file must not be followed");
+            }
+            System.setErr(realErr);
+            int symWarns = errBuf.toString(StandardCharsets.UTF_8).split("revision file", -1).length - 1;
+            require(symWarns == 1, "symlinked file must emit exactly 1 warning, got " + symWarns);
+            require(!Files.isSymbolicLink(stateFile), "atomic rename should replace symlink with regular file");
+            require(sentinelContent.equals(Files.readString(outsideFile, StandardCharsets.UTF_8)),
+                "symlink target must never be modified");
+        } finally {
+            System.setErr(realErr);
+            deleteTree(brokenDir);
+            deleteTree(outsideDir);
+        }
+
+        // 6. Unwritable folder never stops the app, warns once, and keeps enforcing in memory
+        Path roDir = Files.createTempDirectory("dg-java-rev-ro-");
+        errBuf.reset();
+        try {
+            Files.setPosixFilePermissions(roDir, PosixFilePermissions.fromString("r-xr-xr-x"));
+            byte[] rev6 = bundleJson("ws_alpha", 6, routePatch("r6", "/api/six/*", 403));
+            String rev6Sig = signB64(kp, rev6);
+            System.setErr(new PrintStream(errBuf, true, StandardCharsets.UTF_8));
+            try (var gRo = new DoorgooseGuard(hardeningConfig("ro", pub, null).workspaceId("ws_alpha").stateDir(roDir.toString()))) {
+                require(gRo.applyPolicyBundle(wsRev5, wsRev5Sig, pub), "unwritable dir must still apply rev 5 in memory");
+                expectStatus(gRo, "/api/five/x", 403);
+                require(!gRo.applyPolicyBundle(wsRev4, wsRev4Sig, pub), "unwritable dir must still refuse rev 4 in memory");
+                require(gRo.applyPolicyBundle(rev6, rev6Sig, pub), "unwritable dir must still accept newer rev 6");
+                expectStatus(gRo, "/api/six/x", 403);
+            }
+            System.setErr(realErr);
+            int roWarns = errBuf.toString(StandardCharsets.UTF_8).split("could not write revision file", -1).length - 1;
+            require(roWarns == 1, "unwritable dir must emit exactly 1 write warning, got " + roWarns);
+        } finally {
+            System.setErr(realErr);
+            deleteTree(roDir);
+        }
+
+        // 7. Concurrent updates from two threads (same instance and two instances) preserve highest revision
+        Path raceDir = Files.createTempDirectory("dg-java-rev-threads-");
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            List<byte[]> bundles = new ArrayList<>();
+            List<String> sigs = new ArrayList<>();
+            for (int r = 1; r <= 20; r++) {
+                byte[] b = bundleJson("ws_race", r, routePatch("rr" + r, "/api/race/" + r + "/*", 403));
+                bundles.add(b);
+                sigs.add(signB64(kp, b));
+            }
+            try (var g1 = new DoorgooseGuard(hardeningConfig("race-1", pub, null).workspaceId("ws_race").stateDir(raceDir.toString()));
+                 var g2 = new DoorgooseGuard(hardeningConfig("race-2", pub, null).workspaceId("ws_race").stateDir(raceDir.toString()))) {
+                CountDownLatch start = new CountDownLatch(1);
+                Future<Boolean> f1 = pool.submit(() -> {
+                    start.await();
+                    for (int i = 0; i < bundles.size(); i++) {
+                        g1.applyPolicyBundle(bundles.get(i), sigs.get(i), pub);
+                    }
+                    return true;
+                });
+                Future<Boolean> f2 = pool.submit(() -> {
+                    start.await();
+                    for (int i = bundles.size() - 1; i >= 0; i--) {
+                        g2.applyPolicyBundle(bundles.get(i), sigs.get(i), pub);
+                    }
+                    return true;
+                });
+                start.countDown();
+                require(f1.get() && f2.get(), "concurrent threads failed");
+            }
+            List<Path> raceEntries = listDir(raceDir);
+            require(raceEntries.size() == 1, "expected 1 state file and no temp files after race, got " + raceEntries.size());
+            try (var gAfter = new DoorgooseGuard(hardeningConfig("race-after", pub, null).workspaceId("ws_race").stateDir(raceDir.toString()))) {
+                require(!gAfter.applyPolicyBundle(bundles.get(18), sigs.get(18), pub),
+                    "rev 19 must be refused after concurrent rev 20");
+                require(gAfter.applyPolicyBundle(bundles.get(19), sigs.get(19), pub),
+                    "rev 20 must be accepted after concurrent updates");
+            }
+
+            // Same-instance two-thread concurrency
+            Path sharedRaceDir = Files.createTempDirectory("dg-java-rev-shared-");
+            try {
+                try (var gShared = new DoorgooseGuard(hardeningConfig("race-shared", pub, null)
+                    .workspaceId("ws_race").stateDir(sharedRaceDir.toString()))) {
+                    CountDownLatch sharedStart = new CountDownLatch(1);
+                    Future<Boolean> s1 = pool.submit(() -> {
+                        sharedStart.await();
+                        for (int i = 0; i < bundles.size(); i += 2) {
+                            gShared.applyPolicyBundle(bundles.get(i), sigs.get(i), pub);
+                        }
+                        return true;
+                    });
+                    Future<Boolean> s2 = pool.submit(() -> {
+                        sharedStart.await();
+                        for (int i = bundles.size() - 1; i >= 0; i -= 2) {
+                            gShared.applyPolicyBundle(bundles.get(i), sigs.get(i), pub);
+                        }
+                        return true;
+                    });
+                    sharedStart.countDown();
+                    require(s1.get() && s2.get(), "same-instance concurrent threads failed");
+                }
+                try (var gSharedAfter = new DoorgooseGuard(hardeningConfig("race-shared-after", pub, null)
+                    .workspaceId("ws_race").stateDir(sharedRaceDir.toString()))) {
+                    require(!gSharedAfter.applyPolicyBundle(bundles.get(18), sigs.get(18), pub),
+                        "rev 19 must be refused after same-instance concurrent rev 20");
+                    require(gSharedAfter.applyPolicyBundle(bundles.get(19), sigs.get(19), pub),
+                        "rev 20 must be accepted after same-instance concurrent updates");
+                }
+            } finally {
+                deleteTree(sharedRaceDir);
+            }
+        } finally {
+            pool.shutdownNow();
+            deleteTree(raceDir);
+        }
+
+        // 8. publishedAtMs JSON compatibility and HTTP refreshBundle across restart
+        Path httpDir = Files.createTempDirectory("dg-java-rev-http-");
+        HttpServer httpFeed = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            byte[] pubLater = ("{\"workspaceId\":\"ws_alpha\",\"bundleVersion\":\"p5\",\"revision\":5,"
+                + "\"publishedAt\":\"2027-01-02T01:00:00Z\",\"virtualPatches\":["
+                + routePatch("p5", "/api/p5/*", 403) + "],\"aiMcpGuardrails\":{\"reversibleTokenization\":false}}")
+                .getBytes(StandardCharsets.UTF_8);
+            byte[] pubEarlierSameRev = ("{\"workspaceId\":\"ws_alpha\",\"bundleVersion\":\"p5old\",\"revision\":5,"
+                + "\"publishedAt\":\"2027-01-02T00:00:00Z\",\"virtualPatches\":["
+                + routePatch("p5old", "/api/p5old/*", 403) + "],\"aiMcpGuardrails\":{\"reversibleTokenization\":false}}")
+                .getBytes(StandardCharsets.UTF_8);
+            byte[] feedRev4 = signedFeedBody(kp, wsRev4);
+            byte[] feedPubLater = signedFeedBody(kp, pubLater);
+            AtomicReference<byte[]> feedBody = new AtomicReference<>(feedPubLater);
+
+            httpFeed.createContext("/api/v1/guard/bundle", ex -> {
+                byte[] body = feedBody.get();
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(200, body.length);
+                try (OutputStream os = ex.getResponseBody()) { os.write(body); }
+            });
+            httpFeed.start();
+            String endpoint = "http://127.0.0.1:" + httpFeed.getAddress().getPort() + "/api/v1/guard/ingest";
+
+            try (var gHttp1 = new DoorgooseGuard(hardeningConfig("http-1", pub, endpoint)
+                .workspaceId("ws_alpha").stateDir(httpDir.toString()))) {
+                require(gHttp1.refreshBundle(), "refreshBundle should accept signed rev 5 with publishedAt");
+                expectStatus(gHttp1, "/api/p5/x", 403);
+            }
+
+            List<Path> httpFiles = listDir(httpDir);
+            require(httpFiles.size() == 1, "expected 1 state file after HTTP refresh");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> savedMap = (Map<String, Object>) DoorgooseGuard.JsonReader.parse(
+                Files.readString(httpFiles.get(0), StandardCharsets.UTF_8)
+            );
+            require(Long.valueOf(1L).equals(savedMap.get("version")), "expected version=1 in state file");
+            require(Long.valueOf(5L).equals(savedMap.get("revision")), "expected revision=5 in state file");
+            require(Long.valueOf(1798851600000L).equals(savedMap.get("publishedAtMs")),
+                "expected publishedAtMs=1798851600000 in state file, got " + savedMap);
+
+            feedBody.set(feedRev4);
+            try (var gHttp2 = new DoorgooseGuard(hardeningConfig("http-2", pub, endpoint)
+                .workspaceId("ws_alpha").stateDir(httpDir.toString()))) {
+                require(!gHttp2.refreshBundle(), "refreshBundle after restart must refuse older rev 4");
+                expectStatus(gHttp2, "/api/four/x", 200);
+                require(!gHttp2.applyPolicyBundle(pubEarlierSameRev, signB64(kp, pubEarlierSameRev), pub),
+                    "same revision with earlier publishedAt must be refused after restart");
+            }
+        } finally {
+            httpFeed.stop(0);
+            deleteTree(httpDir);
+        }
+
+        System.out.println("DoorgooseGuardTest revision persistence PASSED");
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args.length > 0 && "--env-state-child".equals(args[0])) {
+            System.exit(runEnvChildMode(args));
+        }
         // 1. Static RASP checks: SQLi, XSS, Path Traversal, CmdI
         var sqli = DoorgooseGuard.inspectHttpInput("1%20UNION%20SELECT%20password%20FROM%20users");
         if (!sqli.blocked() || !"sqli".equals(sqli.category())) {
@@ -670,8 +1254,14 @@ public final class DoorgooseGuardTest {
 
         // 4. Shared protection rule cases and bundle feed contract
         runSharedCases(kp, rawPubB64);
+        runPathCaseFile(kp, rawPubB64);
         runBundleFeedContractTests();
         runHardeningTests();
+        runRevisionPersistenceTests();
+        runPathCleaningTests();
+        runRouteFormTests();
+        runCutTests();
+        runAllocationTest();
 
         System.out.println("DoorgooseGuardTest PASSED");
     }

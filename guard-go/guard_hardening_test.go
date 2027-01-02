@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -407,5 +408,199 @@ func TestGoGuardChunkedBodyIsBoundedAndForwardedWhole(t *testing.T) {
 	h.ServeHTTP(rec, chunked(attack))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected an attack at the start of a chunked body to get 403, got %d", rec.Code)
+	}
+}
+
+func TestGoGuardBodyRuleSeesPastTheInspectLimit(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	g := hardeningGuard(t, Config{Mode: "block"})
+	doc := hardeningDoc(1, "", hardeningRule("h_long_body", "/api/body/*", map[string]any{"target": "body", "pattern": "*attack-marker*"}))
+	if err := hardeningApply(g, priv, pub, doc); err != nil {
+		t.Fatalf("ApplyPolicyBundle failed: %v", err)
+	}
+	attack := `{"pad":"` + strings.Repeat("p", 20<<10) + `","q":"attack-marker"}`
+	if g.InspectRequest(RequestContext{Method: "POST", Path: "/api/body/x", Body: attack}).Allowed {
+		t.Fatal("expected a body rule to catch an attack after 20 KB of filler")
+	}
+	h := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/api/body/x", strings.NewReader(attack))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected the middleware to block the attack after 20 KB of filler, got %d", rec.Code)
+	}
+	clean := `{"pad":"` + strings.Repeat("p", 20<<10) + `"}`
+	if !g.InspectRequest(RequestContext{Method: "POST", Path: "/api/body/x", Body: clean}).Allowed {
+		t.Fatal("expected an ordinary large body to pass")
+	}
+}
+
+func TestGoGuardRouteRuleMatchesCleanedPaths(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	g := hardeningGuard(t, Config{Mode: "block"})
+	doc := hardeningDoc(1, "", hardeningRule("h_route_clean", "/api/x", map[string]any{}))
+	if err := hardeningApply(g, priv, pub, doc); err != nil {
+		t.Fatalf("ApplyPolicyBundle failed: %v", err)
+	}
+	for _, path := range []string{"/api/x", "/api/%2e/x", "/api//x", "/api/a/../x", "/api%2Fx", "/api%2fx", "/api%252Fx", "http://host.test/api/x"} {
+		dec := g.InspectRequest(RequestContext{Method: "GET", Path: path})
+		if dec.Allowed || dec.RuleID != "h_route_clean" {
+			t.Fatalf("expected route rule to block %q, got %+v", path, dec)
+		}
+	}
+	if !g.InspectRequest(RequestContext{Method: "GET", Path: "/api/ordinary"}).Allowed {
+		t.Fatal("expected an ordinary request to pass")
+	}
+}
+
+// bodyReadCounter counts the bytes taken from a request body, so a test can see how far the middleware read.
+type bodyReadCounter struct {
+	r io.Reader
+	n int
+}
+
+func (c *bodyReadCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+func TestGoGuardBodyRuleReadsLargeBodiesOnlyOnItsRoute(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	g := hardeningGuard(t, Config{Mode: "block"})
+	doc := hardeningDoc(1, "", hardeningRule("h_body_orders", "/api/orders/*", map[string]any{"target": "body", "pattern": "*attack-marker*"}))
+	if err := hardeningApply(g, priv, pub, doc); err != nil {
+		t.Fatalf("ApplyPolicyBundle failed: %v", err)
+	}
+	var reached bool
+	var readBeforeApp int
+	var src *bodyReadCounter
+	h := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		readBeforeApp = src.n
+		w.WriteHeader(http.StatusOK)
+	}))
+	large := func(path, body string) (*httptest.ResponseRecorder, *bodyReadCounter) {
+		src = &bodyReadCounter{r: strings.NewReader(body)}
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Body = io.NopCloser(src)
+		req.ContentLength = int64(len(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec, src
+	}
+
+	otherBody := `{"pad":"` + strings.Repeat("p", 200<<10) + `","q":"attack-marker"}`
+	rec, _ := large("/api/other", otherBody)
+	if !reached || rec.Code != http.StatusOK {
+		t.Fatalf("expected a large request on another route to reach the app, got %d", rec.Code)
+	}
+	if readBeforeApp > defaultMaxInspectBytes {
+		t.Fatalf("expected at most %d bytes read before the app on another route, got %d", defaultMaxInspectBytes, readBeforeApp)
+	}
+
+	reached = false
+	rec, _ = large("/api/orders/9", otherBody)
+	if rec.Code != http.StatusForbidden || reached {
+		t.Fatalf("expected the body rule to block an attack at the end of a large body on its route, got %d", rec.Code)
+	}
+}
+
+func TestGoGuardRouteRuleIgnoresSchemeInsideThePath(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	g := hardeningGuard(t, Config{Mode: "block"})
+	doc := hardeningDoc(1, "",
+		hardeningRule("h_route_admin", "/admin*", map[string]any{}),
+		hardeningRule("h_route_files", "/files/proxy/*", map[string]any{}),
+	)
+	if err := hardeningApply(g, priv, pub, doc); err != nil {
+		t.Fatalf("ApplyPolicyBundle failed: %v", err)
+	}
+	for _, path := range []string{"/proxy/https://h/admin", "/proxy/https://h/files/proxy/x"} {
+		if dec := g.InspectRequest(RequestContext{Method: "GET", Path: path}); !dec.Allowed {
+			t.Fatalf("expected %q to pass, got %+v", path, dec)
+		}
+	}
+	dec := g.InspectRequest(RequestContext{Method: "GET", Path: "/files//proxy/http://a"})
+	if dec.Allowed || dec.RuleID != "h_route_files" {
+		t.Fatalf("expected /files//proxy/http://a to be blocked by h_route_files, got %+v", dec)
+	}
+}
+
+func TestGoGuardRouteRuleIgnoresTrailingSlashAndPathParams(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	g := hardeningGuard(t, Config{Mode: "block"})
+	doc := hardeningDoc(1, "", hardeningRule("h_route_export", "/api/admin/export", map[string]any{}))
+	if err := hardeningApply(g, priv, pub, doc); err != nil {
+		t.Fatalf("ApplyPolicyBundle failed: %v", err)
+	}
+	for _, path := range []string{"/api/admin/export", "/api/admin/export/", "/api/admin;x/export", "/api/admin;/export/"} {
+		dec := g.InspectRequest(RequestContext{Method: "GET", Path: path})
+		if dec.Allowed || dec.RuleID != "h_route_export" {
+			t.Fatalf("expected route rule to block %q, got %+v", path, dec)
+		}
+	}
+	if !g.InspectRequest(RequestContext{Method: "GET", Path: "/api/admin/exports"}).Allowed {
+		t.Fatal("expected /api/admin/exports to pass")
+	}
+}
+
+func TestGoGuardBodyRuleCopiesBigBodyAtMostOnce(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	g := hardeningGuard(t, Config{Mode: "block"})
+	doc := hardeningDoc(1, "", hardeningRule("h_body_copies", "/api/copies/*", map[string]any{"target": "body", "pattern": "*attack-marker*"}))
+	if err := hardeningApply(g, priv, pub, doc); err != nil {
+		t.Fatalf("ApplyPolicyBundle failed: %v", err)
+	}
+	body := `{"pad":"` + strings.Repeat("p", 900<<10) + `"}`
+	h := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	newReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/api/copies/1", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		return req
+	}
+	h.ServeHTTP(httptest.NewRecorder(), newReq())
+
+	req := newReq()
+	rec := httptest.NewRecorder()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	h.ServeHTTP(rec, req)
+	runtime.ReadMemStats(&after)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected a clean 900 KB body to reach the app, got %d", rec.Code)
+	}
+	allocated := after.TotalAlloc - before.TotalAlloc
+	if allocated > uint64(3*len(body)) {
+		t.Fatalf("expected one copy of a 900 KB body and the smaller buffers it grew through, allocated %d bytes for a %d byte body", allocated, len(body))
+	}
+}
+
+func TestGoGuardDecodedQueryAndSpaceStayInTheCleanedPath(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	g := hardeningGuard(t, Config{Mode: "block"})
+	doc := hardeningDoc(1, "",
+		hardeningRule("h_route_api_admin", "/api/admin", map[string]any{}),
+		hardeningRule("h_route_q", "/api/q", map[string]any{}),
+		hardeningRule("h_route_admin_star", "/admin*", map[string]any{}),
+	)
+	if err := hardeningApply(g, priv, pub, doc); err != nil {
+		t.Fatalf("ApplyPolicyBundle failed: %v", err)
+	}
+	dec := g.InspectRequest(RequestContext{Method: "GET", Path: "/api/a%3F/../admin"})
+	if dec.Allowed || dec.RuleID != "h_route_api_admin" {
+		t.Fatalf("expected /api/a%%3F/../admin to be blocked by h_route_api_admin, got %+v", dec)
+	}
+	if dec := g.InspectRequest(RequestContext{Method: "GET", Path: "/api/q%3F/other"}); !dec.Allowed {
+		t.Fatalf("expected /api/q%%3F/other to pass the rule for /api/q, got %+v", dec)
+	}
+	if dec := g.InspectRequest(RequestContext{Method: "GET", Path: "/x%20/admin/page"}); !dec.Allowed {
+		t.Fatalf("expected /x%%20/admin/page to pass the rule for /admin*, got %+v", dec)
 	}
 }

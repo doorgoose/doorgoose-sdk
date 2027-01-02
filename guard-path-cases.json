@@ -1,0 +1,667 @@
+{
+ "about": "Paths as a server hands them to the guard, without the query. Each group is one rule in block mode. blocked says what every guard library must answer.",
+ "groups": [
+  {
+   "name": "wildcard route",
+   "rule": {
+    "routeGlob": "/api/users/*/delete",
+    "target": "path",
+    "pattern": ""
+   },
+   "cases": [
+    {
+     "method": "GET",
+     "path": "/api/users/7/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a%3Fb/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a?b/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a%20b/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a b/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a#b/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a%23b/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/7/view",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a?b;x/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a%3Fb/delete/",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a b/delete;v=1",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/?/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a%253Fb/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a%2Fb/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a%0Ab/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a%09b/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/jos%C3%A9/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/%FF/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/7 /delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/API/Users/7/Delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/a%2523b/delete",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/7/deleted",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/api/users/7/delete-preview",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/docs/users/7/delete",
+     "body": "",
+     "blocked": false
+    }
+   ]
+  },
+  {
+   "name": "body rule",
+   "rule": {
+    "routeGlob": "/api/users/*/import",
+    "target": "body",
+    "pattern": "evilmark"
+   },
+   "cases": [
+    {
+     "method": "POST",
+     "path": "/api/users/7/import",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/api/users/a%3Fb/import",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/api/users/a?b/import",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/api/users/a%20b/import",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/api/users/a b/import",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/api/users/7/import",
+     "body": "clean",
+     "blocked": false
+    }
+   ]
+  },
+  {
+   "name": "body rule spellings",
+   "rule": {
+    "routeGlob": "/api/import",
+    "target": "body",
+    "pattern": "evilmark"
+   },
+   "cases": [
+    {
+     "method": "POST",
+     "path": "/api/a?/../import",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/api/a b/../import",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/api/a%3F/../import",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/api/import/",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/api/import;v=1",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/api//import",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/api/%69mport",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/api/import/.",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/API/Import",
+     "body": "evilmark",
+     "blocked": true
+    },
+    {
+     "method": "POST",
+     "path": "/api/imports",
+     "body": "evilmark",
+     "blocked": false
+    },
+    {
+     "method": "POST",
+     "path": "/api/import/status",
+     "body": "evilmark",
+     "blocked": false
+    }
+   ]
+  },
+  {
+   "name": "exact route",
+   "rule": {
+    "routeGlob": "/api/admin/export",
+    "target": "path",
+    "pattern": ""
+   },
+   "cases": [
+    {
+     "method": "GET",
+     "path": "/api/admin/export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin/export/",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin;x/export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin%3Bx/export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin/export/y/..",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin/export/.",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api//admin//export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/a%3F/../admin/export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/a?/../admin/export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/a%20b/../admin/export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/a b/../admin/export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/x/..;/admin/export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/orders",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/API/Admin/Export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/%61dmin/export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin%2Fexport",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin%252Fexport",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin/export%2F",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/./admin/export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/%2e%2e/api/admin/export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "//api/admin/export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin/export//",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin/export;jsessionid=1",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api;a/admin;b/export;c",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin/x%3F/../export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin/x%23/../export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "http://h/api/admin/export",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin/exports",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin/export/all",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/api/administrator",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/docs/api/admin/export",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/api/admin/export.bak",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/proxy/http://h/api/admin/export",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/api/search/a%20b",
+     "body": "",
+     "blocked": false
+    }
+   ]
+  },
+  {
+   "name": "path pattern",
+   "rule": {
+    "routeGlob": "/*",
+    "target": "path",
+    "pattern": "admin/secret"
+   },
+   "cases": [
+    {
+     "method": "GET",
+     "path": "/x/admin/secret",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/x/admin;a/secret",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/x/admin%3Ba/secret",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/x/admin//secret",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/x/admin;a//secret",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/x/admin/public",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/x/admin%2Fsecret",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/x/%61dmin/secret",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/x/ADMIN/Secret",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/x/admin/./secret",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/x/admin/y/../secret",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/x/admin;a=1;b=2/secret",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/x/a b/admin/secret",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/x/a%3F/admin;z/secret",
+     "body": "",
+     "blocked": true
+    }
+   ]
+  },
+  {
+   "name": "prefix route",
+   "rule": {
+    "routeGlob": "/admin*",
+    "target": "path",
+    "pattern": ""
+   },
+   "cases": [
+    {
+     "method": "GET",
+     "path": "/admin",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/proxy/https://h/admin",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/x /admin/page",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/x%20/admin/page",
+     "body": "",
+     "blocked": false
+    }
+   ]
+  },
+  {
+   "name": "proxy route",
+   "rule": {
+    "routeGlob": "/files/proxy/*",
+    "target": "path",
+    "pattern": ""
+   },
+   "cases": [
+    {
+     "method": "GET",
+     "path": "/files//proxy/http://a",
+     "body": "",
+     "blocked": true
+    }
+   ]
+  },
+  {
+   "name": "decoded question mark is path text",
+   "rule": {
+    "routeGlob": "/api/q",
+    "target": "path",
+    "pattern": ""
+   },
+   "cases": [
+    {
+     "method": "GET",
+     "path": "/api/q",
+     "body": "",
+     "blocked": true
+    },
+    {
+     "method": "GET",
+     "path": "/api/q%3F/other",
+     "body": "",
+     "blocked": false
+    },
+    {
+     "method": "GET",
+     "path": "/api/q?/other",
+     "body": "",
+     "blocked": false
+    }
+   ]
+  }
+ ]
+}

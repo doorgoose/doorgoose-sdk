@@ -4,12 +4,15 @@
 // polling, ETag/If-None-Match, configured public key only), AI/LLM prompt-injection & PII redaction,
 // MCP tool allowlists, Channel<T>-batched async telemetry + 60s heartbeats, and fail-open circuit breaker.
 
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -25,6 +28,7 @@ public sealed class GuardOptions
     public string Key { get; set; } = Environment.GetEnvironmentVariable("DOORGOOSE_GUARD_KEY") ?? string.Empty;
     public string PublicKey { get; set; } = Environment.GetEnvironmentVariable("DOORGOOSE_GUARD_PUBLIC_KEY") ?? string.Empty;
     public string WorkspaceId { get; set; } = string.Empty; // blank means no workspace check
+    public string StateDir { get; set; } = Environment.GetEnvironmentVariable("DOORGOOSE_GUARD_STATE_DIR") ?? string.Empty;
     public string Endpoint { get; set; } = DefaultEndpoint;
     public string Mode { get; set; } = "block"; // "block" | "monitor"
     public HashSet<string> AllowedMcpTools { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -146,18 +150,24 @@ public sealed class DoorgooseGuardMiddleware
                 ? string.Join('\n', context.Headers.Select(kv => $"{kv.Key}: {kv.Value}"))
                 : string.Empty;
             var dec = _guard.InspectRequest(method, context.Path, $"{rawTarget} {decoded}", cleanQuery, headersText, null, false);
-            if (dec.Allowed
+            var bodyIsInspectable = dec.Allowed
                 && (method == "POST" || method == "PUT" || method == "PATCH")
                 && !string.IsNullOrEmpty(context.Body)
                 && context.Headers.TryGetValue("Content-Type", out var ct)
-                && IsInspectableBodyContentType(ct)
-                && (context.Headers.TryGetValue("Content-Length", out var clStr) && long.TryParse(clStr, out var cl)
-                    ? cl <= MaxBodyContentLength
-                    : context.Body.Length <= MaxBodyContentLength))
+                && IsInspectableBodyContentType(ct);
+            var bodyLength = context.Headers.TryGetValue("Content-Length", out var clStr) && long.TryParse(clStr, out var cl)
+                ? cl
+                : context.Body.Length;
+            // Signed rules see the whole body. The built-in checks see the start of a small one.
+            if (bodyIsInspectable && _guard.HasBodyRules)
+            {
+                dec = _guard.InspectBodyRules(method, context.Path, cleanQuery, headersText, context.Body);
+            }
+            if (bodyIsInspectable && dec.Allowed && bodyLength <= MaxBodyContentLength)
             {
                 var maxBytes = _guard.MaxInspectBytes;
                 var bodySnippet = context.Body.Length > maxBytes ? context.Body[..maxBytes] : context.Body;
-                dec = _guard.InspectRequest(method, context.Path, $"{bodySnippet} {DoorgooseGuard.LenientPercentDecode(bodySnippet)}", cleanQuery, headersText, bodySnippet, true);
+                dec = _guard.InspectRequest(method, context.Path, $"{bodySnippet} {DoorgooseGuard.LenientPercentDecode(bodySnippet)}", cleanQuery, headersText, null, true);
             }
             if (!dec.Allowed)
             {
@@ -308,6 +318,15 @@ public sealed class DoorgooseGuard : IDisposable
     private const int MaxRulePathLength = 200;
     private const int MaxRuleWildcards = 4;
     private const int MaxBundleResponseBytes = 4 * 1024 * 1024;
+    private const int MaxStateFileBytes = 64 * 1024;
+    private static readonly byte[] Ed25519SpkiPrefix = { 0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00 };
+    private static readonly JsonSerializerOptions StateFileKeyJsonOptions = new()
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+    private static readonly ConcurrentDictionary<string, object> StatePathLocks = new(StringComparer.Ordinal);
+
+    private sealed record PersistedRevisionState(long? Revision, double? PublishedAtMs);
 
     private static readonly Regex SqliRegex = new(
         @"(\bunion\s+(?:all\s+)?select\b|\bor\s+1\s*=\s*1\b|;\s*drop\s+table\b|'\s*or\s*'1'\s*=\s*'1)",
@@ -361,18 +380,31 @@ public sealed class DoorgooseGuard : IDisposable
     private readonly Task? _workerTask;
     private readonly object _bundleLock = new();
     private readonly string _configuredPublicKey;
+    private readonly string _stateDir;
+    private readonly HashSet<string> _stateWarnedKeys = new(StringComparer.Ordinal);
     private string _bundleETag = string.Empty;
     private bool _hasBundle;
-    private int _bundleRevision;
+    private long? _bundleRevision;
+    private double? _bundlePublishedAtMs;
     private volatile List<VirtualPatchRule> _virtualPatches = new();
     private int _consecutiveFailures;
     private long _circuitOpenUntilTicks;
     private int _disposed;
     private int _warnedNoPublicKey;
+    private long _notFullyCheckedRequests;
 
     public string Service => _options.Service;
 
     public int MaxInspectBytes => Math.Max(512, _options.MaxInspectBytes);
+
+    /// <summary>Text size that rules see per request. Longer bodies are cut to two parts.</summary>
+    public int RuleInspectLimitBytes => Math.Max(1048576, MaxInspectBytes);
+
+    /// <summary>Count of requests whose text was longer than the rule limit, so not fully checked.</summary>
+    public long NotFullyCheckedRequests => Interlocked.Read(ref _notFullyCheckedRequests);
+
+    /// <summary>True when at least one active rule targets the body.</summary>
+    internal bool HasBodyRules => _virtualPatches.Any(r => string.Equals((r.Target ?? "path").Trim(), "body", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>A rule status is used only from 400 to 599. Any other value becomes 403.</summary>
     internal static int ToRuleStatus(int status) => status >= 400 && status <= 599 ? status : 403;
@@ -382,7 +414,9 @@ public sealed class DoorgooseGuard : IDisposable
     public DoorgooseGuard(GuardOptions? options = null, HttpClient? httpClient = null)
     {
         _options = options ?? new GuardOptions();
+        _notFullyCheckedRequests = 0;
         _configuredPublicKey = (_options.PublicKey ?? string.Empty).Trim();
+        _stateDir = (_options.StateDir ?? string.Empty).Trim();
         _ownsHttp = httpClient is null;
         var baseTimeout = _options.BundleTimeout > _options.HttpTimeout ? _options.BundleTimeout : _options.HttpTimeout;
         // Redirects are not followed, so the key header never goes to another host.
@@ -588,15 +622,39 @@ public sealed class DoorgooseGuard : IDisposable
                 return false;
             }
 
-            var revision = 0;
+            long? incomingRev = null;
             if (doc.RootElement.TryGetProperty("revision", out var revEl) && revEl.ValueKind == JsonValueKind.Number)
             {
-                revision = revEl.GetInt32();
+                if (revEl.TryGetInt64(out var revVal))
+                {
+                    if (revVal < 0)
+                    {
+                        return false;
+                    }
+                    incomingRev = revVal;
+                }
+                else if (revEl.TryGetDouble(out var revDouble) && revDouble < 0)
+                {
+                    return false;
+                }
             }
-            if (revision < 0)
+
+            long? incomingPubMs = null;
+            var publishedAtRaw = GetOptionalString(doc.RootElement, "publishedAt");
+            if (!string.IsNullOrWhiteSpace(publishedAtRaw)
+                && DateTimeOffset.TryParse(
+                    publishedAtRaw,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                    out var parsedDto))
             {
-                return false;
+                var ms = parsedDto.ToUnixTimeMilliseconds();
+                if (ms >= 0)
+                {
+                    incomingPubMs = ms;
+                }
             }
+            double? incomingPubDouble = incomingPubMs.HasValue ? (double)incomingPubMs.Value : null;
 
             var workspaceId = (GetOptionalString(doc.RootElement, "workspaceId") ?? string.Empty).Trim();
             var expectedWorkspace = (_options.WorkspaceId ?? string.Empty).Trim();
@@ -639,16 +697,33 @@ public sealed class DoorgooseGuard : IDisposable
 
             lock (_bundleLock)
             {
-                if (_hasBundle && revision < _bundleRevision)
+                if (_hasBundle && IsBundleOlderThan(incomingRev, incomingPubDouble, _bundleRevision, _bundlePublishedAtMs))
                 {
                     return false;
                 }
-                _virtualPatches = rules;
-                _hasBundle = true;
-                _bundleRevision = revision;
-                if (!string.IsNullOrEmpty(newETag))
+
+                if (_stateDir.Length > 0)
                 {
-                    _bundleETag = newETag;
+                    var scopeWorkspace = expectedWorkspace.Length > 0
+                        ? expectedWorkspace
+                        : (workspaceId.Length > 0 ? workspaceId : (_options.Key ?? string.Empty).Trim());
+                    var stateKey = ComputeStateFileName(scopeWorkspace, NormalizePublicKeyB64(publicKeyB64));
+                    var filePath = Path.Combine(_stateDir, stateKey);
+                    var pathLock = GetPathLock(filePath);
+                    lock (pathLock)
+                    {
+                        var persisted = ReadPersistedStateFromDisk(stateKey, filePath);
+                        if (persisted is not null && IsBundleOlderThan(incomingRev, incomingPubDouble, persisted.Revision, persisted.PublishedAtMs))
+                        {
+                            return false;
+                        }
+                        ActivateVerifiedBundle(rules, incomingRev, incomingPubDouble, newETag);
+                        SavePersistedRevisionLocked(stateKey, filePath, incomingRev, incomingPubMs, persisted);
+                    }
+                }
+                else
+                {
+                    ActivateVerifiedBundle(rules, incomingRev, incomingPubDouble, newETag);
                 }
             }
             return true;
@@ -656,6 +731,284 @@ public sealed class DoorgooseGuard : IDisposable
         catch
         {
             return false;
+        }
+    }
+
+    private void ActivateVerifiedBundle(List<VirtualPatchRule> rules, long? revision, double? publishedAtMs, string newETag)
+    {
+        _virtualPatches = rules;
+        _hasBundle = true;
+        if (revision.HasValue)
+        {
+            _bundleRevision = revision.Value;
+        }
+        if (publishedAtMs.HasValue)
+        {
+            _bundlePublishedAtMs = publishedAtMs.Value;
+        }
+        if (!string.IsNullOrEmpty(newETag))
+        {
+            _bundleETag = newETag;
+        }
+    }
+
+    private static object GetPathLock(string filePath)
+    {
+        string full;
+        try
+        {
+            full = Path.GetFullPath(filePath);
+        }
+        catch
+        {
+            full = filePath;
+        }
+        return StatePathLocks.GetOrAdd(full, static _ => new object());
+    }
+
+    internal static string NormalizePublicKeyB64(string publicKeyB64)
+    {
+        var trimmed = (publicKeyB64 ?? string.Empty).Trim();
+        if (trimmed.Length == 0) return string.Empty;
+        try
+        {
+            var pub = Convert.FromBase64String(trimmed);
+            if (pub.Length == 44 && pub.AsSpan(0, Ed25519SpkiPrefix.Length).SequenceEqual(Ed25519SpkiPrefix))
+            {
+                return Convert.ToBase64String(pub, Ed25519SpkiPrefix.Length, 32);
+            }
+            return Convert.ToBase64String(pub);
+        }
+        catch
+        {
+            return trimmed;
+        }
+    }
+
+    internal static string ComputeStateFileName(string scopeWorkspace, string scopePublicKey)
+    {
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new[] { "v1", scopeWorkspace, scopePublicKey }, StateFileKeyJsonOptions);
+        var hash = SHA256.HashData(payload);
+        return $"guard-revision-{Convert.ToHexString(hash.AsSpan(0, 16)).ToLowerInvariant()}.json";
+    }
+
+    private static bool IsBundleOlderThan(long? incomingRev, double? incomingPubMs, long? baseRev, double? basePubMs)
+    {
+        if (baseRev.HasValue)
+        {
+            if (!incomingRev.HasValue || incomingRev.Value < baseRev.Value)
+            {
+                return true;
+            }
+            if (incomingRev.Value > baseRev.Value)
+            {
+                return false;
+            }
+            return basePubMs.HasValue && incomingPubMs.HasValue && incomingPubMs.Value < basePubMs.Value;
+        }
+        return basePubMs.HasValue && incomingPubMs.HasValue && incomingPubMs.Value < basePubMs.Value;
+    }
+
+    private static PersistedRevisionState? TryParsePersistedRevisionText(string raw)
+    {
+        using var doc = JsonDocument.Parse(raw);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+        long? revision = null;
+        if (doc.RootElement.TryGetProperty("revision", out var revEl) && revEl.ValueKind != JsonValueKind.Null)
+        {
+            if (revEl.ValueKind != JsonValueKind.Number || !revEl.TryGetInt64(out var revVal) || revVal < 0)
+            {
+                return null;
+            }
+            revision = revVal;
+        }
+        double? publishedAtMs = null;
+        if (doc.RootElement.TryGetProperty("publishedAtMs", out var pubEl) && pubEl.ValueKind != JsonValueKind.Null)
+        {
+            if (pubEl.ValueKind != JsonValueKind.Number || !pubEl.TryGetDouble(out var pubVal) || !double.IsFinite(pubVal) || pubVal < 0)
+            {
+                return null;
+            }
+            publishedAtMs = pubVal;
+        }
+        if (!revision.HasValue && !publishedAtMs.HasValue)
+        {
+            return null;
+        }
+        return new PersistedRevisionState(revision, publishedAtMs);
+    }
+
+    private void WarnStateOnce(string warnKey, string message)
+    {
+        if (!_stateWarnedKeys.Add(warnKey))
+        {
+            return;
+        }
+        try
+        {
+            Console.Error.WriteLine(message);
+        }
+        catch
+        {
+            // Strict fail-open invariant.
+        }
+    }
+
+    private PersistedRevisionState? ReadPersistedStateFromDisk(string stateKey, string filePath)
+    {
+        try
+        {
+            var fi = new FileInfo(filePath);
+            if (fi.LinkTarget is not null)
+            {
+                WarnStateOnce($"read:{stateKey}", $"[doorgoose-guard] ignoring symbolic link revision file in {_stateDir}");
+                return null;
+            }
+            FileAttributes attrs;
+            try
+            {
+                attrs = fi.Attributes;
+            }
+            catch (FileNotFoundException)
+            {
+                return null;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return null;
+            }
+            if ((int)attrs == -1)
+            {
+                return null;
+            }
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                WarnStateOnce($"read:{stateKey}", $"[doorgoose-guard] ignoring symbolic link revision file in {_stateDir}");
+                return null;
+            }
+            if (!fi.Exists || (attrs & (FileAttributes.Directory | FileAttributes.Device)) != 0 || fi.Length > MaxStateFileBytes)
+            {
+                WarnStateOnce($"read:{stateKey}", $"[doorgoose-guard] ignoring broken revision file in {_stateDir}");
+                return null;
+            }
+
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var buffer = new byte[MaxStateFileBytes + 1];
+            var total = 0;
+            while (total < buffer.Length)
+            {
+                var read = fs.Read(buffer, total, buffer.Length - total);
+                if (read == 0) break;
+                total += read;
+            }
+            if (total > MaxStateFileBytes)
+            {
+                WarnStateOnce($"read:{stateKey}", $"[doorgoose-guard] ignoring broken revision file in {_stateDir}");
+                return null;
+            }
+            var parsed = TryParsePersistedRevisionText(Encoding.UTF8.GetString(buffer, 0, total));
+            if (parsed is null)
+            {
+                WarnStateOnce($"read:{stateKey}", $"[doorgoose-guard] ignoring broken revision file in {_stateDir}");
+            }
+            return parsed;
+        }
+        catch (FileNotFoundException)
+        {
+            return null;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return null;
+        }
+        catch
+        {
+            WarnStateOnce($"read:{stateKey}", $"[doorgoose-guard] could not read revision file in {_stateDir}; ignoring saved state");
+            return null;
+        }
+    }
+
+    private void SavePersistedRevisionLocked(
+        string stateKey,
+        string filePath,
+        long? incomingRev,
+        long? incomingPubMs,
+        PersistedRevisionState? prior)
+    {
+        if (!incomingRev.HasValue && !incomingPubMs.HasValue)
+        {
+            return;
+        }
+        double? incomingPubDouble = incomingPubMs.HasValue ? (double)incomingPubMs.Value : null;
+        if (prior is not null
+            && prior.Revision == incomingRev
+            && (!incomingPubDouble.HasValue || (prior.PublishedAtMs.HasValue && prior.PublishedAtMs.Value >= incomingPubDouble.Value)))
+        {
+            return;
+        }
+
+        var randHex = Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+        var tmpPath = Path.Combine(_stateDir, $".{stateKey}.tmp-{Environment.ProcessId}-{randHex}");
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Directory.CreateDirectory(_stateDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+            else
+            {
+                Directory.CreateDirectory(_stateDir);
+            }
+
+            byte[] body;
+            using (var ms = new MemoryStream())
+            {
+                using (var writer = new Utf8JsonWriter(ms))
+                {
+                    writer.WriteStartObject();
+                    writer.WriteNumber("version", 1);
+                    if (incomingRev.HasValue)
+                    {
+                        writer.WriteNumber("revision", incomingRev.Value);
+                    }
+                    else
+                    {
+                        writer.WriteNull("revision");
+                    }
+                    if (incomingPubMs.HasValue)
+                    {
+                        writer.WriteNumber("publishedAtMs", incomingPubMs.Value);
+                    }
+                    writer.WriteEndObject();
+                }
+                ms.WriteByte((byte)'\n');
+                body = ms.ToArray();
+            }
+
+            var streamOptions = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+            };
+            if (!OperatingSystem.IsWindows())
+            {
+                streamOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            }
+            using (var fs = new FileStream(tmpPath, streamOptions))
+            {
+                fs.Write(body, 0, body.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tmpPath, filePath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            WarnStateOnce($"write:{stateKey}", $"[doorgoose-guard] could not write revision file in {_stateDir}; continuing without saving");
         }
     }
 
@@ -689,7 +1042,7 @@ public sealed class DoorgooseGuard : IDisposable
 
             var vpBlocked = EvaluateVirtualPatches(
                 cleanMethod,
-                cleanRoute,
+                RoutePathForRules(cleanRoute, query is null),
                 fullRoute,
                 effectiveQuery,
                 headers ?? string.Empty,
@@ -915,6 +1268,7 @@ public sealed class DoorgooseGuard : IDisposable
     public static string LenientPercentDecode(string raw)
     {
         if (string.IsNullOrEmpty(raw)) return string.Empty;
+        if (raw.IndexOf('%') < 0 && raw.IndexOf('+') < 0) return raw;
         var cur = raw;
         for (var pass = 0; pass < 2; pass++)
         {
@@ -991,11 +1345,11 @@ public sealed class DoorgooseGuard : IDisposable
         var maxLen = anchored ? MaxRulePathLength : MaxRulePatternLength;
         if (!IsSafeWildcardValue(pat, maxLen)) return false;
 
-        var text = input.ToLowerInvariant();
+        var text = input;
         var parts = pat.Split('*');
         if (parts.Length == 1)
         {
-            return anchored ? text == pat : text.Contains(pat, StringComparison.Ordinal);
+            return anchored ? string.Equals(text, pat, StringComparison.OrdinalIgnoreCase) : text.Contains(pat, StringComparison.OrdinalIgnoreCase);
         }
         var pos = 0;
         var last = parts.Length - 1;
@@ -1005,16 +1359,16 @@ public sealed class DoorgooseGuard : IDisposable
             if (part.Length == 0) continue;
             if (anchored && i == 0)
             {
-                if (!text.StartsWith(part, StringComparison.Ordinal)) return false;
+                if (!text.StartsWith(part, StringComparison.OrdinalIgnoreCase)) return false;
                 pos = part.Length;
             }
             else if (anchored && i == last)
             {
-                return text.Length >= pos + part.Length && text.EndsWith(part, StringComparison.Ordinal);
+                return text.Length >= pos + part.Length && text.EndsWith(part, StringComparison.OrdinalIgnoreCase);
             }
             else
             {
-                var idx = text.IndexOf(part, pos, StringComparison.Ordinal);
+                var idx = text.IndexOf(part, pos, StringComparison.OrdinalIgnoreCase);
                 if (idx < 0) return false;
                 pos = idx + part.Length;
             }
@@ -1022,16 +1376,152 @@ public sealed class DoorgooseGuard : IDisposable
         return true;
     }
 
+    // Cleaned paths are matched whole. A decoded %3F or %20 is part of the path, so nothing is cut here.
+    private static bool MatchCleanRouteGlob(string glob, string cleanPath)
+    {
+        var cleanGlob = glob.Trim();
+        if (cleanGlob.Length == 0) return false;
+        return MatchSafeWildcard(cleanGlob, cleanPath, anchored: true);
+    }
+
+    // Matches the text as it is. The decoded copy is tried only when decoding changes the text, and each is matched on its own.
+    private static bool MatchSurfaceText(string pattern, string text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        if (MatchSafeWildcard(pattern, text, anchored: false)) return true;
+        var decoded = LenientPercentDecode(text);
+        return !string.Equals(decoded, text, StringComparison.Ordinal) && MatchSafeWildcard(pattern, decoded, anchored: false);
+    }
+
+    /// <summary>A path the caller gives as a path keeps its ? and spaces. A raw route string loses its method and, with rawRoute, its query.</summary>
+    private static string RoutePathForRules(string route, bool rawRoute)
+    {
+        var s = (route ?? string.Empty).Trim();
+        if (!s.StartsWith('/'))
+        {
+            var sp = s.IndexOf(' ');
+            if (sp >= 0) s = s[(sp + 1)..].Trim();
+        }
+        if (rawRoute)
+        {
+            var q = s.IndexOf('?');
+            if (q >= 0) s = s[..q];
+        }
+        return s;
+    }
+
+    /// <summary>Removes ;... from every segment, before . and .. are resolved.</summary>
+    private static string StripSemicolonParts(string path)
+    {
+        return string.Join('/', path.Split('/').Select(seg => { var k = seg.IndexOf(';'); return k >= 0 ? seg[..k] : seg; }));
+    }
+
     private static bool MatchRouteGlob(string glob, string routePath)
     {
         var cleanGlob = glob.Trim();
         if (cleanGlob.Length == 0) return false;
-        var pathOnly = routePath.Trim();
-        var sp = pathOnly.IndexOf(' ');
-        if (sp >= 0) pathOnly = pathOnly[(sp + 1)..].Trim();
-        var q = pathOnly.IndexOf('?');
-        if (q >= 0) pathOnly = pathOnly[..q];
-        return MatchSafeWildcard(cleanGlob, pathOnly, anchored: true);
+        return MatchSafeWildcard(cleanGlob, routePath.Trim(), anchored: true);
+    }
+
+    /// <summary>Route path cleaned for matching: strips scheme and host, decodes %XX up to 3 times (no + to space), joins slashes, resolves . and .., keeps a trailing slash.</summary>
+    internal static string CleanRoutePath(string raw, bool dropPathParams = false)
+    {
+        var s = (raw ?? string.Empty).Trim();
+        var schemeEnd = s.IndexOf("://", StringComparison.Ordinal);
+        if (schemeEnd > 0 && s[..schemeEnd].All(char.IsLetterOrDigit))
+        {
+            var slash = s.IndexOf('/', schemeEnd + 3);
+            s = slash >= 0 ? s[slash..] : "/";
+        }
+        for (var i = 0; i < 3; i++)
+        {
+            var next = DecodePercentNoPlus(s);
+            if (next == s) break;
+            s = next;
+        }
+        if (dropPathParams && s.Contains(';'))
+        {
+            var kept = s.Split('/');
+            for (var k = 0; k < kept.Length; k++)
+            {
+                var semi = kept[k].IndexOf(';');
+                if (semi >= 0) kept[k] = kept[k][..semi];
+            }
+            s = string.Join('/', kept);
+        }
+        var parts = s.Split('/');
+        var trailing = s.EndsWith('/');
+        var segments = new List<string>();
+        foreach (var seg in parts)
+        {
+            if (seg.Length == 0 || seg == ".") continue;
+            if (seg == "..")
+            {
+                if (segments.Count > 0) segments.RemoveAt(segments.Count - 1);
+                continue;
+            }
+            segments.Add(seg);
+        }
+        var result = "/" + string.Join('/', segments);
+        if (trailing && segments.Count > 0) result += "/";
+        return result;
+    }
+
+    private static void AddRouteForms(List<string> forms, string path)
+    {
+        forms.Add(path);
+        if (path.Length > 1 && path[^1] == '/') forms.Add(path[..^1]);
+    }
+
+    private static string DecodePercentNoPlus(string s)
+    {
+        if (s.IndexOf('%') < 0) return s;
+        var sb = new StringBuilder(s.Length);
+        for (var i = 0; i < s.Length; i++)
+        {
+            if (s[i] == '%' && i + 2 < s.Length)
+            {
+                var hi = HexVal(s[i + 1]);
+                var lo = HexVal(s[i + 2]);
+                if (hi >= 0 && lo >= 0)
+                {
+                    sb.Append((char)((hi << 4) | lo));
+                    i += 2;
+                    continue;
+                }
+            }
+            sb.Append(s[i]);
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>Checks body-target rules only. Built-in checks are not run here. Long text is cut into two parts.</summary>
+    internal GuardDecision InspectBodyRules(string method, string route, string? query, string? headers, string body)
+    {
+        var sw = Stopwatch.StartNew();
+        var cleanMethod = (method ?? string.Empty).Trim().ToUpperInvariant();
+        var cleanRoute = route ?? "/";
+        var fullRoute = string.IsNullOrEmpty(cleanMethod) ? cleanRoute : $"{cleanMethod} {cleanRoute}";
+        var limit = RuleInspectLimitBytes;
+        var parts = new List<string>();
+        if (body.Length > limit)
+        {
+            var half = limit / 2;
+            parts.Add(body[..half]);
+            parts.Add(body[^half..]);
+            Interlocked.Increment(ref _notFullyCheckedRequests);
+        }
+        else
+        {
+            parts.Add(body);
+        }
+        foreach (var part in parts)
+        {
+            var vpBlocked = EvaluateVirtualPatches(cleanMethod, cleanRoute, fullRoute, query ?? string.Empty, headers ?? string.Empty, part, true, sw);
+            if (vpBlocked is not null) return vpBlocked;
+        }
+        var latencyUs = Math.Max(1, (long)(sw.Elapsed.TotalMilliseconds * 1000.0));
+        return new GuardDecision(true, string.Empty, string.Empty, latencyUs);
     }
 
     private GuardDecision? EvaluateVirtualPatches(
@@ -1046,7 +1536,14 @@ public sealed class DoorgooseGuard : IDisposable
     {
         var rules = _virtualPatches;
         if (rules.Count == 0) return null;
-        var pathOnly = route.Split('?', 2)[0];
+        var pathOnly = route;
+        var cleanPath = CleanRoutePath(pathOnly);
+        var semiPath = StripSemicolonParts(pathOnly);
+        var rawForms = new List<string>();
+        AddRouteForms(rawForms, pathOnly);
+        var cleanForms = new List<string>();
+        AddRouteForms(cleanForms, cleanPath);
+        AddRouteForms(cleanForms, CleanRoutePath(pathOnly, dropPathParams: true));
         foreach (var rule in rules)
         {
             if (string.IsNullOrWhiteSpace(rule.RouteGlob)) continue;
@@ -1069,7 +1566,27 @@ public sealed class DoorgooseGuard : IDisposable
             {
                 continue;
             }
-            if (!MatchRouteGlob(rule.RouteGlob, pathOnly))
+            var routeHit = false;
+            foreach (var form in rawForms)
+            {
+                if (MatchRouteGlob(rule.RouteGlob, form))
+                {
+                    routeHit = true;
+                    break;
+                }
+            }
+            if (!routeHit)
+            {
+                foreach (var form in cleanForms)
+                {
+                    if (MatchCleanRouteGlob(rule.RouteGlob, form))
+                    {
+                        routeHit = true;
+                        break;
+                    }
+                }
+            }
+            if (!routeHit)
             {
                 continue;
             }
@@ -1079,15 +1596,19 @@ public sealed class DoorgooseGuard : IDisposable
                 {
                     continue;
                 }
-                var surface = target switch
+                var matched = target switch
                 {
-                    "path" => $"{pathOnly}\n{LenientPercentDecode(pathOnly)}",
-                    "query" => string.IsNullOrEmpty(query) ? string.Empty : $"{query}\n{LenientPercentDecode(query)}",
-                    "header" => headers,
-                    "body" => string.IsNullOrEmpty(body) ? string.Empty : $"{body}\n{LenientPercentDecode(body)}",
-                    _ => string.Empty,
+                    "path" => MatchSurfaceText(rulePattern, pathOnly)
+                        || MatchSurfaceText(rulePattern, cleanPath)
+                        || MatchSurfaceText(rulePattern, semiPath)
+                        || MatchSurfaceText(rulePattern, CleanRoutePath(semiPath))
+                        || MatchSurfaceText(rulePattern, StripSemicolonParts(cleanPath)),
+                    "query" => MatchSurfaceText(rulePattern, query),
+                    "header" => !string.IsNullOrEmpty(headers) && MatchSafeWildcard(rulePattern, headers, anchored: false),
+                    "body" => MatchSurfaceText(rulePattern, body),
+                    _ => false,
                 };
-                if (string.IsNullOrEmpty(surface) || !MatchSafeWildcard(rulePattern, surface, anchored: false))
+                if (!matched)
                 {
                     continue;
                 }

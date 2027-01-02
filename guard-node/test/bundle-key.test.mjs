@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, sign } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 import { DoorgooseGuard } from '../dist/index.js'
 
@@ -269,6 +271,346 @@ test('a rule set with a lower revision than the applied one is refused', async (
   assert.equal(guard.evaluateVirtualPatch('GET /api/four/x', { method: 'GET', path: '/api/four/x' }), null)
   assert.equal(guard.evaluateVirtualPatch('GET /api/five/x', { method: 'GET', path: '/api/five/x' })?.allowed, false)
   await guard.shutdown()
+})
+
+test('without stateDir nothing is saved on disk and restart accepts older revisions', async () => {
+  const { priv, rawPubB64 } = makeKeyPair()
+  const five = signRuleSet(ruleSetDoc({ revision: 5, workspaceId: 'ws_alpha', routeGlob: '/api/five/*' }), priv)
+  const four = signRuleSet(ruleSetDoc({ revision: 4, workspaceId: 'ws_alpha', routeGlob: '/api/four/*' }), priv)
+
+  const g1 = new DoorgooseGuard({
+    service: 'orders-api',
+    key: '',
+    endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+    workspaceId: 'ws_alpha',
+    publicKey: rawPubB64,
+    flushIntervalMs: 0,
+    heartbeatIntervalMs: 0,
+    bundleIntervalMs: 0,
+  })
+  assert.equal(await g1.applyPolicyBundle(five.payload, five.signature, rawPubB64), true)
+  await g1.shutdown()
+
+  const g2 = new DoorgooseGuard({
+    service: 'orders-api',
+    key: '',
+    endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+    workspaceId: 'ws_alpha',
+    publicKey: rawPubB64,
+    flushIntervalMs: 0,
+    heartbeatIntervalMs: 0,
+    bundleIntervalMs: 0,
+  })
+  assert.equal(await g2.applyPolicyBundle(four.payload, four.signature, rawPubB64), true)
+  assert.equal(g2.evaluateVirtualPatch('GET /api/four/x', { method: 'GET', path: '/api/four/x' })?.allowed, false)
+  await g2.shutdown()
+})
+
+test('with stateDir or DOORGOOSE_GUARD_STATE_DIR a restart refuses an older rule set and writes mode 0600', async () => {
+  const { priv, rawPubB64 } = makeKeyPair()
+  const dir = mkdtempSync(path.join(tmpdir(), 'dg-guard-rev-old-'))
+  let current = signRuleSet(ruleSetDoc({ revision: 5, workspaceId: 'ws_alpha', routeGlob: '/api/five/*' }), priv)
+  const server = await startFeed((req, res) => sendJson(res, feedAnswer(current)))
+  try {
+    const g1 = feedGuard(server, {
+      key: 'dg_guard_secret_never_stored',
+      workspaceId: 'ws_alpha',
+      publicKey: rawPubB64,
+      stateDir: dir,
+    })
+    assert.equal(await g1.refreshBundle(), true)
+    await g1.shutdown()
+
+    const entries = readdirSync(dir)
+    assert.equal(entries.length, 1, 'expected one state file and no leftover temp files')
+    const filePath = path.join(dir, entries[0])
+    assert.equal(statSync(filePath).mode & 0o777, 0o600)
+    const content = readFileSync(filePath, 'utf8')
+    assert.equal(content.includes('dg_guard_secret_never_stored'), false, 'must not store secret key')
+    assert.equal(JSON.parse(content).revision, 5)
+
+    // Restart using DOORGOOSE_GUARD_STATE_DIR with an older bundle (rev 4)
+    current = signRuleSet(ruleSetDoc({ revision: 4, workspaceId: 'ws_alpha', routeGlob: '/api/four/*' }), priv)
+    const prevEnv = process.env.DOORGOOSE_GUARD_STATE_DIR
+    process.env.DOORGOOSE_GUARD_STATE_DIR = dir
+    try {
+      const g2 = feedGuard(server, {
+        key: 'dg_guard_secret_never_stored',
+        workspaceId: 'ws_alpha',
+        publicKey: rawPubB64,
+      })
+      assert.equal(await g2.refreshBundle(), false)
+      const handler = g2.wrapFetch(() => new Response('ok', { status: 200 }))
+      assert.equal((await handler(new Request('https://app.example/api/four/x'))).status, 200)
+      await g2.shutdown()
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.DOORGOOSE_GUARD_STATE_DIR
+      } else {
+        process.env.DOORGOOSE_GUARD_STATE_DIR = prevEnv
+      }
+    }
+  } finally {
+    await stopFeed(server)
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('restart accepts the same revision and a newer revision, then refuses the old one', async () => {
+  const { priv, rawPubB64 } = makeKeyPair()
+  const dir = mkdtempSync(path.join(tmpdir(), 'dg-guard-rev-new-'))
+  try {
+    const rev5 = signRuleSet(ruleSetDoc({ revision: 5, workspaceId: 'ws_alpha', routeGlob: '/api/five/*' }), priv)
+    const rev6 = signRuleSet(ruleSetDoc({ revision: 6, workspaceId: 'ws_alpha', routeGlob: '/api/six/*' }), priv)
+
+    const g1 = new DoorgooseGuard({
+      service: 'orders-api',
+      key: '',
+      endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+      workspaceId: 'ws_alpha',
+      publicKey: rawPubB64,
+      stateDir: dir,
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      bundleIntervalMs: 0,
+    })
+    assert.equal(await g1.applyPolicyBundle(rev5.payload, rev5.signature, rawPubB64), true)
+    await g1.shutdown()
+
+    // Restart with the same revision (rev 5) and then a newer revision (rev 6)
+    const g2 = new DoorgooseGuard({
+      service: 'orders-api',
+      key: '',
+      endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+      workspaceId: 'ws_alpha',
+      publicKey: rawPubB64,
+      stateDir: dir,
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      bundleIntervalMs: 0,
+    })
+    assert.equal(await g2.applyPolicyBundle(rev5.payload, rev5.signature, rawPubB64), true)
+    assert.equal(g2.evaluateVirtualPatch('GET /api/five/x', { method: 'GET', path: '/api/five/x' })?.allowed, false)
+    assert.equal(await g2.applyPolicyBundle(rev6.payload, rev6.signature, rawPubB64), true)
+    assert.equal(g2.evaluateVirtualPatch('GET /api/six/x', { method: 'GET', path: '/api/six/x' })?.allowed, false)
+    assert.equal(g2.evaluateVirtualPatch('GET /api/five/x', { method: 'GET', path: '/api/five/x' }), null)
+    await g2.shutdown()
+
+    const entries = readdirSync(dir)
+    assert.equal(entries.length, 1)
+    const filePath = path.join(dir, entries[0])
+    assert.equal(statSync(filePath).mode & 0o777, 0o600)
+    assert.equal(JSON.parse(readFileSync(filePath, 'utf8')).revision, 6)
+
+    // Next restart refuses rev 5
+    const g3 = new DoorgooseGuard({
+      service: 'orders-api',
+      key: '',
+      endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+      workspaceId: 'ws_alpha',
+      publicKey: rawPubB64,
+      stateDir: dir,
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      bundleIntervalMs: 0,
+    })
+    assert.equal(await g3.applyPolicyBundle(rev5.payload, rev5.signature, rawPubB64), false)
+    assert.equal(await g3.applyPolicyBundle(rev6.payload, rev6.signature, rawPubB64), true)
+    await g3.shutdown()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a broken or unreadable state file logs one warning, counts as no memory, and keeps working', async () => {
+  const { priv, rawPubB64 } = makeKeyPair()
+  const dir = mkdtempSync(path.join(tmpdir(), 'dg-guard-rev-broken-'))
+  const warnings = []
+  const originalWarn = console.warn
+  console.warn = (...args) => warnings.push(args.join(' '))
+  try {
+    const rev5 = signRuleSet(ruleSetDoc({ revision: 5, workspaceId: 'ws_alpha', routeGlob: '/api/five/*' }), priv)
+    const rev3 = signRuleSet(ruleSetDoc({ revision: 3, workspaceId: 'ws_alpha', routeGlob: '/api/three/*' }), priv)
+    const rev2 = signRuleSet(ruleSetDoc({ revision: 2, workspaceId: 'ws_alpha', routeGlob: '/api/two/*' }), priv)
+
+    const g1 = new DoorgooseGuard({
+      service: 'orders-api',
+      key: '',
+      endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+      workspaceId: 'ws_alpha',
+      publicKey: rawPubB64,
+      stateDir: dir,
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      bundleIntervalMs: 0,
+    })
+    assert.equal(await g1.applyPolicyBundle(rev5.payload, rev5.signature, rawPubB64), true)
+    await g1.shutdown()
+
+    const filePath = path.join(dir, readdirSync(dir)[0])
+    writeFileSync(filePath, '{not-valid-json', 'utf8')
+
+    // Restart with broken file: warns once, accepts rev 3, repairs file
+    const g2 = new DoorgooseGuard({
+      service: 'orders-api',
+      key: '',
+      endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+      workspaceId: 'ws_alpha',
+      publicKey: rawPubB64,
+      stateDir: dir,
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      bundleIntervalMs: 0,
+    })
+    assert.equal(await g2.applyPolicyBundle(rev3.payload, rev3.signature, rawPubB64), true)
+    assert.equal(await g2.applyPolicyBundle(rev2.payload, rev2.signature, rawPubB64), false)
+    assert.equal(warnings.length, 1, 'broken file must emit exactly one warning')
+    assert.equal(g2.evaluateVirtualPatch('GET /api/three/x', { method: 'GET', path: '/api/three/x' })?.allowed, false)
+    assert.equal(JSON.parse(readFileSync(filePath, 'utf8')).revision, 3)
+    await g2.shutdown()
+
+    // Unreadable file (mode 0000): warns once, counts as no memory, and replaces file atomically
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      warnings.length = 0
+      chmodSync(filePath, 0o000)
+      const g3 = new DoorgooseGuard({
+        service: 'orders-api',
+        key: '',
+        endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+        workspaceId: 'ws_alpha',
+        publicKey: rawPubB64,
+        stateDir: dir,
+        flushIntervalMs: 0,
+        heartbeatIntervalMs: 0,
+        bundleIntervalMs: 0,
+      })
+      assert.equal(await g3.applyPolicyBundle(rev2.payload, rev2.signature, rawPubB64), true)
+      assert.equal(warnings.length, 1, 'unreadable file must emit exactly one warning')
+      assert.equal(statSync(filePath).mode & 0o777, 0o600)
+      assert.equal(JSON.parse(readFileSync(filePath, 'utf8')).revision, 2)
+      await g3.shutdown()
+    }
+  } finally {
+    console.warn = originalWarn
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a folder without write rights never stops the app and keeps enforcing rules in memory', async () => {
+  const { priv, rawPubB64 } = makeKeyPair()
+  const dir = mkdtempSync(path.join(tmpdir(), 'dg-guard-rev-ro-'))
+  const warnings = []
+  const originalWarn = console.warn
+  console.warn = (...args) => warnings.push(args.join(' '))
+  try {
+    chmodSync(dir, 0o555)
+    const rev5 = signRuleSet(ruleSetDoc({ revision: 5, workspaceId: 'ws_alpha', routeGlob: '/api/five/*' }), priv)
+    const rev4 = signRuleSet(ruleSetDoc({ revision: 4, workspaceId: 'ws_alpha', routeGlob: '/api/four/*' }), priv)
+    const errors = []
+    const guard = new DoorgooseGuard({
+      service: 'orders-api',
+      key: '',
+      endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+      workspaceId: 'ws_alpha',
+      publicKey: rawPubB64,
+      stateDir: dir,
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      bundleIntervalMs: 0,
+      onError: (err) => errors.push(err),
+    })
+
+    assert.equal(await guard.applyPolicyBundle(rev5.payload, rev5.signature, rawPubB64), true)
+    assert.equal(guard.evaluateVirtualPatch('GET /api/five/x', { method: 'GET', path: '/api/five/x' })?.allowed, false)
+    assert.equal(await guard.applyPolicyBundle(rev4.payload, rev4.signature, rawPubB64), false)
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      assert.equal(errors.length, 1)
+      assert.equal(warnings.length, 1)
+    }
+    await guard.shutdown()
+  } finally {
+    console.warn = originalWarn
+    chmodSync(dir, 0o755)
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('two workspaces in one folder keep separate revisions across restarts', async () => {
+  const { priv, rawPubB64 } = makeKeyPair()
+  const dir = mkdtempSync(path.join(tmpdir(), 'dg-guard-rev-two-ws-'))
+  try {
+    const alpha10 = signRuleSet(ruleSetDoc({ revision: 10, workspaceId: 'ws_alpha', routeGlob: '/api/alpha/*' }), priv)
+    const alpha9 = signRuleSet(ruleSetDoc({ revision: 9, workspaceId: 'ws_alpha', routeGlob: '/api/alpha-old/*' }), priv)
+    const beta2 = signRuleSet(ruleSetDoc({ revision: 2, workspaceId: 'ws_beta', routeGlob: '/api/beta/*' }), priv)
+    const beta1 = signRuleSet(ruleSetDoc({ revision: 1, workspaceId: 'ws_beta', routeGlob: '/api/beta-old/*' }), priv)
+
+    const gA1 = new DoorgooseGuard({
+      service: 'orders-api',
+      key: '',
+      endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+      workspaceId: 'ws_alpha',
+      publicKey: rawPubB64,
+      stateDir: dir,
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      bundleIntervalMs: 0,
+    })
+    const gB1 = new DoorgooseGuard({
+      service: 'billing-api',
+      key: '',
+      endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+      workspaceId: 'ws_beta',
+      publicKey: rawPubB64,
+      stateDir: dir,
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      bundleIntervalMs: 0,
+    })
+
+    assert.equal(await gA1.applyPolicyBundle(alpha10.payload, alpha10.signature, rawPubB64), true)
+    assert.equal(await gB1.applyPolicyBundle(beta2.payload, beta2.signature, rawPubB64), true)
+    await gA1.shutdown()
+    await gB1.shutdown()
+
+    const files = readdirSync(dir)
+    assert.equal(files.length, 2, 'each workspace must have its own state file')
+    for (const f of files) {
+      assert.equal(statSync(path.join(dir, f)).mode & 0o777, 0o600)
+    }
+
+    // Restart both workspaces sharing the same folder
+    const gA2 = new DoorgooseGuard({
+      service: 'orders-api',
+      key: '',
+      endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+      workspaceId: 'ws_alpha',
+      publicKey: rawPubB64,
+      stateDir: dir,
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      bundleIntervalMs: 0,
+    })
+    const gB2 = new DoorgooseGuard({
+      service: 'billing-api',
+      key: '',
+      endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+      workspaceId: 'ws_beta',
+      publicKey: rawPubB64,
+      stateDir: dir,
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      bundleIntervalMs: 0,
+    })
+
+    assert.equal(await gA2.applyPolicyBundle(alpha9.payload, alpha9.signature, rawPubB64), false)
+    assert.equal(await gA2.applyPolicyBundle(alpha10.payload, alpha10.signature, rawPubB64), true)
+    assert.equal(await gB2.applyPolicyBundle(beta1.payload, beta1.signature, rawPubB64), false)
+    assert.equal(await gB2.applyPolicyBundle(beta2.payload, beta2.signature, rawPubB64), true)
+    await gA2.shutdown()
+    await gB2.shutdown()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 const sharedCases = JSON.parse(readFileSync(new URL('../../guard-cases.json', import.meta.url), 'utf8'))

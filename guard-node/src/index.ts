@@ -22,6 +22,8 @@ export interface GuardConfig {
   publicKey?: string
   /** Optional workspace id. When set, a rule set for another workspace is refused. */
   workspaceId?: string
+  /** Optional folder on Node.js where the highest accepted rule set revision is kept per workspace and key. */
+  stateDir?: string
   /** Optional bundle feed URL override (defaults to deriving /api/v1/guard/bundle from endpoint). */
   bundleEndpoint?: string
   /** Bundle feed refresh interval in ms (default 60000). */
@@ -157,6 +159,167 @@ function resolveBundleUrl(rawAddress: string): string {
 
 /** Largest rule set answer the feed may send. Same limit as the Python guard. */
 const MAX_BUNDLE_RESPONSE_BYTES = 4 * 1024 * 1024
+const MAX_STATE_FILE_BYTES = 64 * 1024
+const NODE_FS_MOD = 'node:fs'
+const NODE_FS_PROMISES_MOD = 'node:fs/promises'
+const NODE_PATH_MOD = 'node:path'
+
+interface PersistedRevisionState {
+  revision: number | null
+  publishedAtMs: number | null
+}
+
+interface NodeFsFileHandle {
+  readFile(encoding: 'utf8'): Promise<string>
+  writeFile(data: string, encoding: 'utf8'): Promise<void>
+  chmod(mode: number): Promise<void>
+  stat(): Promise<{ isFile(): boolean; size: number }>
+  close(): Promise<void>
+}
+
+interface NodeFsPromises {
+  mkdir(path: string, options: { recursive?: boolean; mode?: number }): Promise<string | undefined>
+  open(path: string, flags: number | string, mode?: number): Promise<NodeFsFileHandle>
+  rename(oldPath: string, newPath: string): Promise<void>
+  unlink(path: string): Promise<void>
+}
+
+interface NodeFsConstants {
+  O_RDONLY?: number
+  O_WRONLY?: number
+  O_CREAT?: number
+  O_EXCL?: number
+  O_NOFOLLOW?: number
+}
+
+interface NodePath {
+  join(...paths: string[]): string
+}
+
+let nodeFsModulesPromise: Promise<{
+  fsPromises: NodeFsPromises
+  fsConstants?: NodeFsConstants
+  path: NodePath
+} | null> | null = null
+
+function canUseNodeFilesystem(): boolean {
+  try {
+    if (isEdgeWorkerRuntime()) return false
+    const proc = (globalThis as { process?: { versions?: { node?: unknown } } }).process
+    return typeof proc?.versions?.node === 'string' && proc.versions.node.length > 0
+  } catch {
+    return false
+  }
+}
+
+async function loadNodeFsModules(): Promise<{
+  fsPromises: NodeFsPromises
+  fsConstants?: NodeFsConstants
+  path: NodePath
+} | null> {
+  if (!canUseNodeFilesystem()) return null
+  if (!nodeFsModulesPromise) {
+    nodeFsModulesPromise = (async () => {
+      try {
+        const [fsPromises, fsSync, path] = await Promise.all([
+          import(/* @vite-ignore */ NODE_FS_PROMISES_MOD) as Promise<NodeFsPromises>,
+          import(/* @vite-ignore */ NODE_FS_MOD) as Promise<{ constants?: NodeFsConstants }>,
+          import(/* @vite-ignore */ NODE_PATH_MOD) as Promise<NodePath>,
+        ])
+        if (!fsPromises || !path) return null
+        return { fsPromises, fsConstants: fsSync?.constants, path }
+      } catch {
+        return null
+      }
+    })()
+  }
+  return nodeFsModulesPromise
+}
+
+function normalizePublicKeyB64(publicKeyB64: string): string {
+  const pub = decodeBase64Bytes(publicKeyB64)
+  if (!pub) return publicKeyB64.trim()
+  let raw = pub
+  if (pub.byteLength === 44 && ED25519_SPKI_PREFIX.every((b, idx) => pub[idx] === b)) {
+    raw = pub.subarray(ED25519_SPKI_PREFIX.length)
+  }
+  let bin = ''
+  for (let i = 0; i < raw.byteLength; i++) {
+    bin += String.fromCharCode(raw[i])
+  }
+  return btoa(bin)
+}
+
+async function stateFileName(scopeWorkspace: string, scopePublicKey: string): Promise<string> {
+  const input = new TextEncoder().encode(JSON.stringify(['v1', scopeWorkspace, scopePublicKey]))
+  const subtle = globalThis.crypto?.subtle
+  if (subtle) {
+    const digest = new Uint8Array(await subtle.digest('SHA-256', toArrayBufferCopy(input)))
+    let hex = ''
+    for (let i = 0; i < 16; i++) {
+      hex += digest[i].toString(16).padStart(2, '0')
+    }
+    return `guard-revision-${hex}.json`
+  }
+  let h1 = 0x811c9dc5
+  let h2 = 0x811c9dc5
+  for (let i = 0; i < input.length; i++) {
+    h1 ^= input[i]
+    h1 = Math.imul(h1, 0x01000193)
+    h2 ^= input[input.length - 1 - i]
+    h2 = Math.imul(h2, 0x01000193)
+  }
+  return `guard-revision-${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}.json`
+}
+
+function parsePersistedRevisionText(raw: string): PersistedRevisionState | null {
+  const parsed = JSON.parse(raw) as unknown
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null
+  }
+  const obj = parsed as { revision?: unknown; publishedAtMs?: unknown }
+  let revision: number | null = null
+  if (obj.revision !== undefined && obj.revision !== null) {
+    if (
+      typeof obj.revision !== 'number' ||
+      !Number.isFinite(obj.revision) ||
+      !Number.isInteger(obj.revision) ||
+      obj.revision < 0
+    ) {
+      return null
+    }
+    revision = obj.revision
+  }
+  let publishedAtMs: number | null = null
+  if (obj.publishedAtMs !== undefined && obj.publishedAtMs !== null) {
+    if (typeof obj.publishedAtMs !== 'number' || !Number.isFinite(obj.publishedAtMs) || obj.publishedAtMs < 0) {
+      return null
+    }
+    publishedAtMs = obj.publishedAtMs
+  }
+  if (revision === null && publishedAtMs === null) {
+    return null
+  }
+  return { revision, publishedAtMs }
+}
+
+function isBundleOlderThan(
+  incomingRev: number | null,
+  incomingPubMs: number | null,
+  baseRev: number | null,
+  basePubMs: number | null,
+): boolean {
+  if (baseRev !== null) {
+    if (incomingRev === null || incomingRev < baseRev) {
+      return true
+    }
+    if (incomingRev > baseRev) {
+      return false
+    }
+    return basePubMs !== null && incomingPubMs !== null && incomingPubMs < basePubMs
+  }
+  return basePubMs !== null && incomingPubMs !== null && incomingPubMs < basePubMs
+}
 
 /** Reads the feed answer as JSON and stops once it passes MAX_BUNDLE_RESPONSE_BYTES. */
 async function readBundleAnswer(res: Response): Promise<unknown> {
@@ -323,11 +486,53 @@ function matchSafeWildcard(pattern: string, input: string, anchored: boolean): b
   return true
 }
 
-function matchRouteGlob(glob: string, routePath: string): boolean {
+/** Signed rules look at a whole text up to this size. Beyond it they look at its first and last part. */
+const MAX_RULE_CHECK_BYTES = 1048576
+/** Largest body read for body rules. */
+const MAX_RULE_BODY_READ_BYTES = 8 * 1048576
+
+/** The path a server is likely to act on: percent codes decoded, slashes joined and dot parts resolved. */
+function cleanRoutePath(raw: string, dropParams = false): string {
+  let path = raw.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, '')
+  for (let pass = 0; pass < 3; pass++) {
+    const next = path.replace(/(?:%[0-9a-f]{2})+/gi, (seq) => {
+      try {
+        return decodeURIComponent(seq)
+      } catch {
+        return seq.replace(/%[0-9a-f]{2}/gi, (code) => String.fromCharCode(Number.parseInt(code.slice(1), 16)))
+      }
+    })
+    if (next === path) break
+    path = next
+  }
+  const parts: string[] = []
+  let last = ''
+  for (const segment of path.split('/')) {
+    const part = dropParams ? segment.split(';', 1)[0] : segment
+    last = part
+    if (part === '..') parts.pop()
+    else if (part !== '' && part !== '.') parts.push(part)
+  }
+  const trailing = parts.length > 0 && last === ''
+  return `/${parts.join('/')}${trailing ? '/' : ''}`
+}
+
+/** The raw and cleaned paths, also without ;parts and without a final slash. */
+function routeForms(routePath: string): string[] {
+  // Only a leading method is cut. A path that starts with a slash may hold spaces of its own.
+  const text = routePath.trim()
+  const raw = text.startsWith('/') || !text.includes(' ') ? text : text.slice(text.indexOf(' ') + 1).trim()
+  const forms = [raw, cleanRoutePath(raw), cleanRoutePath(raw, true)]
+  for (const form of forms.slice()) {
+    if (form.length > 1 && form.endsWith('/')) forms.push(form.slice(0, -1))
+  }
+  return [...new Set(forms)]
+}
+
+function matchRouteGlob(glob: string, forms: string[]): boolean {
   const cleanGlob = glob.trim()
   if (!cleanGlob) return false
-  const pathOnly = routePath.includes(' ') ? routePath.slice(routePath.indexOf(' ') + 1).trim() : routePath.trim()
-  return matchSafeWildcard(cleanGlob, pathOnly, true)
+  return forms.some((form) => matchSafeWildcard(cleanGlob, form, true))
 }
 
 const SQLI_PATTERN =
@@ -527,7 +732,11 @@ export class DoorgooseGuard {
   private bundleUrl: string
   private configuredPublicKey: string
   private readonly workspaceId: string
+  private readonly stateDir: string
   private noKeyWarned = false
+  private readonly stateWarnedKeys = new Set<string>()
+  private readonly persistedRevisions = new Map<string, PersistedRevisionState | null>()
+  private bundleApplyChain: Promise<unknown> = Promise.resolve()
   private bundleEtag = ''
   private currentBundleRevision: number | null = null
   private currentBundlePublishedAtMs: number | null = null
@@ -544,6 +753,7 @@ export class DoorgooseGuard {
   private readonly timeoutMs: number
   private readonly inspectBody: boolean
   private readonly maxInspectBytes: number
+  private notFullyCheckedCount = 0
   private readonly sdkRuntime: string
   private readonly heartbeatIntervalMs: number
   private readonly circuitBreakerCooldownMs: number
@@ -573,6 +783,7 @@ export class DoorgooseGuard {
     this.bundleUrl = resolveBundleUrl(config.bundleEndpoint || envBundleEndpoint || config.endpoint || envEndpoint)
     this.configuredPublicKey = (config.publicKey ?? readProcessEnv('DOORGOOSE_GUARD_PUBLIC_KEY')).trim()
     this.workspaceId = (config.workspaceId ?? '').trim()
+    this.stateDir = (config.stateDir ?? readProcessEnv('DOORGOOSE_GUARD_STATE_DIR')).trim()
     this.bundleIntervalMs =
       config.bundleIntervalMs !== undefined ? Math.max(0, config.bundleIntervalMs) : DEFAULT_BUNDLE_INTERVAL_MS
     this.bundleTimeoutMs = Math.max(50, config.bundleTimeoutMs ?? DEFAULT_BUNDLE_TIMEOUT_MS)
@@ -1060,31 +1271,174 @@ export class DoorgooseGuard {
     }
   }
 
-  private isOlderBundle(bundle: PolicyBundle): boolean {
+  private isOlderBundle(bundle: PolicyBundle, persisted?: PersistedRevisionState | null): boolean {
     const incomingRev =
       typeof bundle.revision === 'number' && Number.isFinite(bundle.revision) ? bundle.revision : null
     const incomingPubRaw = typeof bundle.publishedAt === 'string' ? Date.parse(bundle.publishedAt) : Number.NaN
     const incomingPubMs = Number.isFinite(incomingPubRaw) ? incomingPubRaw : null
 
-    if (this.currentBundleRevision !== null) {
-      if (incomingRev === null || incomingRev < this.currentBundleRevision) {
-        return true
+    if (isBundleOlderThan(incomingRev, incomingPubMs, this.currentBundleRevision, this.currentBundlePublishedAtMs)) {
+      return true
+    }
+    if (persisted && isBundleOlderThan(incomingRev, incomingPubMs, persisted.revision, persisted.publishedAtMs)) {
+      return true
+    }
+    return false
+  }
+
+  private warnStateOnce(warnKey: string, message: string): void {
+    if (this.stateWarnedKeys.has(warnKey)) return
+    this.stateWarnedKeys.add(warnKey)
+    try {
+      console.warn(message)
+    } catch {
+      // fail-open
+    }
+  }
+
+  private async resolveStateKey(bundle: PolicyBundle, publicKeyB64: string): Promise<string> {
+    const bundleWs = typeof bundle.workspaceId === 'string' ? bundle.workspaceId.trim() : ''
+    const scopeWorkspace = this.workspaceId || bundleWs || this.key
+    const scopeKey = normalizePublicKeyB64(publicKeyB64)
+    return stateFileName(scopeWorkspace, scopeKey)
+  }
+
+  private async loadPersistedRevision(stateKey: string): Promise<PersistedRevisionState | null> {
+    if (this.persistedRevisions.has(stateKey)) {
+      return this.persistedRevisions.get(stateKey) ?? null
+    }
+    const mods = await loadNodeFsModules()
+    if (!mods) {
+      this.persistedRevisions.set(stateKey, null)
+      return null
+    }
+    const filePath = mods.path.join(this.stateDir, stateKey)
+    let handle: NodeFsFileHandle | null = null
+    try {
+      const oRdOnly = mods.fsConstants?.O_RDONLY
+      const oNoFollow = mods.fsConstants?.O_NOFOLLOW ?? 0
+      const flags = typeof oRdOnly === 'number' ? oRdOnly | oNoFollow : 'r'
+      handle = await mods.fsPromises.open(filePath, flags)
+      const stat = await handle.stat()
+      if (!stat.isFile() || stat.size > MAX_STATE_FILE_BYTES) {
+        this.warnStateOnce(`read:${stateKey}`, `doorgoose guard: ignoring broken revision file in ${this.stateDir}`)
+        this.persistedRevisions.set(stateKey, null)
+        return null
       }
-      if (incomingRev > this.currentBundleRevision) {
+      const text = await handle.readFile('utf8')
+      const parsed = parsePersistedRevisionText(text)
+      if (!parsed) {
+        this.warnStateOnce(`read:${stateKey}`, `doorgoose guard: ignoring broken revision file in ${this.stateDir}`)
+        this.persistedRevisions.set(stateKey, null)
+        return null
+      }
+      this.persistedRevisions.set(stateKey, parsed)
+      return parsed
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code
+      if (code !== 'ENOENT') {
+        this.warnStateOnce(
+          `read:${stateKey}`,
+          `doorgoose guard: could not read revision file in ${this.stateDir}; ignoring saved state`,
+        )
+        this.onError?.(err)
+      }
+      this.persistedRevisions.set(stateKey, null)
+      return null
+    } finally {
+      if (handle) {
+        await handle.close().catch(() => undefined)
+      }
+    }
+  }
+
+  private async savePersistedRevision(
+    stateKey: string,
+    bundle: PolicyBundle,
+    prior: PersistedRevisionState | null,
+  ): Promise<void> {
+    const incomingRev =
+      typeof bundle.revision === 'number' && Number.isFinite(bundle.revision) ? bundle.revision : null
+    const incomingPubRaw = typeof bundle.publishedAt === 'string' ? Date.parse(bundle.publishedAt) : Number.NaN
+    const incomingPubMs = Number.isFinite(incomingPubRaw) ? incomingPubRaw : null
+    if (incomingRev === null && incomingPubMs === null) {
+      return
+    }
+    if (
+      prior &&
+      prior.revision === incomingRev &&
+      (incomingPubMs === null || (prior.publishedAtMs !== null && prior.publishedAtMs >= incomingPubMs))
+    ) {
+      return
+    }
+    const mods = await loadNodeFsModules()
+    if (!mods) return
+
+    const filePath = mods.path.join(this.stateDir, stateKey)
+    const rand = Math.random().toString(16).slice(2)
+    const tmpPath = mods.path.join(this.stateDir, `.${stateKey}.tmp-${Date.now()}-${rand}`)
+    const nextState: PersistedRevisionState = {
+      revision: incomingRev,
+      publishedAtMs: incomingPubMs,
+    }
+    const body = JSON.stringify({
+      version: 1,
+      revision: incomingRev,
+      ...(incomingPubMs !== null ? { publishedAtMs: incomingPubMs } : {}),
+    }) + '\n'
+
+    try {
+      await mods.fsPromises.mkdir(this.stateDir, { recursive: true, mode: 0o700 })
+      const oWrOnly = mods.fsConstants?.O_WRONLY
+      const oCreat = mods.fsConstants?.O_CREAT
+      const oExcl = mods.fsConstants?.O_EXCL
+      const oNoFollow = mods.fsConstants?.O_NOFOLLOW ?? 0
+      const flags =
+        typeof oWrOnly === 'number' && typeof oCreat === 'number' && typeof oExcl === 'number'
+          ? oWrOnly | oCreat | oExcl | oNoFollow
+          : 'wx'
+      const handle = await mods.fsPromises.open(tmpPath, flags, 0o600)
+      try {
+        await handle.writeFile(body, 'utf8')
+        await handle.chmod(0o600)
+      } finally {
+        await handle.close().catch(() => undefined)
+      }
+      await mods.fsPromises.rename(tmpPath, filePath)
+      this.persistedRevisions.set(stateKey, nextState)
+    } catch (err) {
+      await mods.fsPromises.unlink(tmpPath).catch(() => undefined)
+      this.warnStateOnce(
+        `write:${stateKey}`,
+        `doorgoose guard: could not write revision file in ${this.stateDir}; continuing without saving`,
+      )
+      this.onError?.(err)
+    }
+  }
+
+  private async acceptVerifiedBundle(bundle: PolicyBundle, publicKeyB64: string): Promise<boolean> {
+    if (!this.isForThisWorkspace(bundle)) {
+      return false
+    }
+    const run = async (): Promise<boolean> => {
+      let stateKey = ''
+      let persisted: PersistedRevisionState | null = null
+      if (this.stateDir) {
+        stateKey = await this.resolveStateKey(bundle, publicKeyB64)
+        persisted = await this.loadPersistedRevision(stateKey)
+      }
+      if (this.isOlderBundle(bundle, persisted)) {
         return false
       }
-      return (
-        this.currentBundlePublishedAtMs !== null &&
-        incomingPubMs !== null &&
-        incomingPubMs < this.currentBundlePublishedAtMs
-      )
+      this.activateVerifiedBundle(bundle)
+      if (this.stateDir && stateKey) {
+        await this.savePersistedRevision(stateKey, bundle, persisted)
+      }
+      return true
     }
-
-    return (
-      this.currentBundlePublishedAtMs !== null &&
-      incomingPubMs !== null &&
-      incomingPubMs < this.currentBundlePublishedAtMs
-    )
+    const result = this.bundleApplyChain.then(run, run)
+    this.bundleApplyChain = result.catch(() => undefined)
+    return result
   }
 
   private activateVerifiedBundle(bundle: PolicyBundle): void {
@@ -1189,10 +1543,9 @@ export class DoorgooseGuard {
         return false
       }
       const bundle = parsePolicyBundle(payloadBytes)
-      if (!bundle || !this.isForThisWorkspace(bundle) || this.isOlderBundle(bundle)) {
+      if (!bundle || !(await this.acceptVerifiedBundle(bundle, this.configuredPublicKey))) {
         return false
       }
-      this.activateVerifiedBundle(bundle)
       const etag = res.headers?.get?.('etag')?.trim()
       if (etag) this.bundleEtag = etag
       this.lastBundleAnswerAtMs = Date.now()
@@ -1218,9 +1571,7 @@ export class DoorgooseGuard {
     if (!valid) return false
     const bundle = parsePolicyBundle(payload)
     if (!bundle) return false
-    if (!this.isForThisWorkspace(bundle) || this.isOlderBundle(bundle)) return false
-    this.activateVerifiedBundle(bundle)
-    return true
+    return this.acceptVerifiedBundle(bundle, publicKeyB64)
   }
 
   evaluateVirtualPatch(
@@ -1232,17 +1583,14 @@ export class DoorgooseGuard {
     const start = nowMicros()
     const spaceIdx = route.indexOf(' ')
     const routeMethod = ctx?.method ?? (spaceIdx >= 0 ? route.slice(0, spaceIdx) : '')
-    const routePath = ctx?.path ?? (spaceIdx >= 0 ? route.slice(spaceIdx + 1) : route)
+    // A path given by the caller may be decoded, so a ? in it belongs to the path. Only the raw route text has a query to cut.
+    const routePath = ctx?.path ?? (spaceIdx >= 0 ? route.slice(spaceIdx + 1) : route).split(/[?#]/, 1)[0]
+    const forms = routeForms(routePath)
     for (const rule of this.virtualPatches) {
       if (!rule || typeof rule !== 'object' || typeof rule.routeGlob !== 'string') {
         continue
       }
-      const ruleService = typeof rule.service === 'string' ? rule.service : ''
-      if (ruleService && ruleService !== '*' && ruleService !== this.service) {
-        continue
-      }
-      const ruleMethod = typeof rule.method === 'string' ? rule.method.trim() : ''
-      if (ruleMethod && ruleMethod !== '*' && (!routeMethod || ruleMethod.toUpperCase() !== routeMethod.toUpperCase())) {
+      if (!this.ruleApplies(rule, routeMethod, forms)) {
         continue
       }
       const rulePattern = typeof rule.pattern === 'string' ? rule.pattern.trim() : ''
@@ -1250,26 +1598,21 @@ export class DoorgooseGuard {
       if (opts?.onlyBodyRules && (!rulePattern || target !== 'body')) {
         continue
       }
-      if (!matchRouteGlob(rule.routeGlob, routePath)) {
-        continue
-      }
       if (rulePattern) {
         if (!isSafeWildcardValue(rulePattern, MAX_RULE_PATTERN_LENGTH)) {
           continue
         }
-        let surface = ''
+        let texts: string[] = []
         if (target === 'path') {
-          surface = `${routePath}\n${DoorgooseGuard.safePercentDecode(routePath)}`
+          texts = [[routePath, DoorgooseGuard.safePercentDecode(routePath), ...forms].join('\n')]
         } else if (target === 'query') {
-          const q = ctx?.query ?? ''
-          surface = q ? `${q}\n${DoorgooseGuard.safePercentDecode(q)}` : ''
+          texts = this.ruleSurfaces(ctx?.query ?? '', true)
         } else if (target === 'header') {
-          surface = ctx?.headers ?? ''
+          texts = this.ruleSurfaces(ctx?.headers ?? '', false)
         } else if (target === 'body') {
-          const b = ctx?.body ?? ''
-          surface = b ? `${b}\n${DoorgooseGuard.safePercentDecode(b)}` : ''
+          texts = this.ruleSurfaces(ctx?.body ?? '', true)
         }
-        if (!surface || !matchSafeWildcard(rulePattern, surface, false)) {
+        if (!texts.some((text) => matchSafeWildcard(rulePattern, text, false))) {
           continue
         }
       }
@@ -1303,6 +1646,37 @@ export class DoorgooseGuard {
       }
     }
     return null
+  }
+
+  /** Whether a rule's service, method and route are those of this request. */
+  private ruleApplies(rule: VirtualPatchRule, method: string, forms: string[]): boolean {
+    const service = typeof rule.service === 'string' ? rule.service : ''
+    if (service && service !== '*' && service !== this.service) return false
+    const ruleMethod = typeof rule.method === 'string' ? rule.method.trim() : ''
+    if (ruleMethod && ruleMethod !== '*' && (!method || ruleMethod.toUpperCase() !== method.toUpperCase())) return false
+    return matchRouteGlob(rule.routeGlob, forms)
+  }
+
+  /** The texts a rule looks at: the whole text, or the first and last part of one over the limit. */
+  private ruleSurfaces(text: string, decode: boolean): string[] {
+    if (!text) return []
+    const limit = Math.max(MAX_RULE_CHECK_BYTES, this.maxInspectBytes)
+    const parts = text.length <= limit ? [text] : [text.slice(0, limit / 2), text.slice(-limit / 2)]
+    if (!decode) return parts
+    return parts.flatMap((part) => {
+      if (!/[%+]/.test(part)) return [part]
+      const decoded = DoorgooseGuard.safePercentDecode(part)
+      return decoded === part ? [part] : [part, decoded]
+    })
+  }
+
+  private countIfNotFullyChecked(length: number): void {
+    if (length > Math.max(MAX_RULE_CHECK_BYTES, this.maxInspectBytes)) this.notFullyCheckedCount += 1
+  }
+
+  /** Requests so far with a body too large for the rules to look at all of it. */
+  get notFullyChecked(): number {
+    return this.notFullyCheckedCount
   }
 
   private inspectSurface(
@@ -1349,18 +1723,19 @@ export class DoorgooseGuard {
               .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : (v ?? '')}`)
               .join('\n')
           : ''
-        const bodyText =
-          typeof req.body === 'string'
-            ? req.body.slice(0, this.maxInspectBytes)
-            : req.body !== undefined && req.body !== null
-              ? (() => {
-                  try {
-                    return JSON.stringify(req.body).slice(0, this.maxInspectBytes)
-                  } catch {
-                    return ''
-                  }
-                })()
-              : ''
+        let bodyText = ''
+        if (typeof req.body === 'string') {
+          bodyText = req.body
+        } else if (ArrayBuffer.isView(req.body)) {
+          bodyText = new TextDecoder().decode(req.body)
+        } else if (req.body !== undefined && req.body !== null) {
+          try {
+            bodyText = JSON.stringify(req.body) ?? ''
+          } catch {
+            bodyText = ''
+          }
+        }
+        this.countIfNotFullyChecked(bodyText.length)
         const inspected = `${rawTarget} ${DoorgooseGuard.safePercentDecode(rawTarget)}`
         const blocked = this.inspectSurface(inspected, route, {
           method,
@@ -1449,40 +1824,53 @@ export class DoorgooseGuard {
         ) {
           const contentType = request.headers.get('content-type') ?? ''
           const contentLen = Number(request.headers.get('content-length') ?? '0')
-          if (isInspectableBodyContentType(contentType) && (!Number.isFinite(contentLen) || contentLen <= 65536)) {
+          const builtInChecks = !Number.isFinite(contentLen) || contentLen <= 65536
+          const forms = routeForms(url.pathname)
+          const bodyRules = this.virtualPatches.some(
+            (rule) =>
+              rule?.target === 'body' &&
+              typeof rule.routeGlob === 'string' &&
+              Boolean(rule.pattern) &&
+              this.ruleApplies(rule, request.method, forms),
+          )
+          if (isInspectableBodyContentType(contentType) && (builtInChecks || bodyRules)) {
             try {
               const cloned = request.clone()
-              let bodySnippet = ''
+              const readLimit = bodyRules ? MAX_RULE_BODY_READ_BYTES : this.maxInspectBytes
+              let bodyText = ''
+              let cut = false
               if (cloned.body && typeof cloned.body.getReader === 'function') {
                 const reader = cloned.body.getReader()
-                const chunks: Uint8Array[] = []
+                // Decoded as it arrives, so the body is not also collected into a second buffer.
+                const decoder = new TextDecoder()
                 let total = 0
                 try {
-                  while (total < this.maxInspectBytes) {
+                  while (total < readLimit) {
                     const { value, done } = await reader.read()
                     if (done || !value) break
-                    const remaining = this.maxInspectBytes - total
-                    chunks.push(value.byteLength > remaining ? value.subarray(0, remaining) : value)
+                    const remaining = readLimit - total
+                    cut = value.byteLength > remaining
+                    bodyText += decoder.decode(cut ? value.subarray(0, remaining) : value, { stream: true })
                     total += Math.min(value.byteLength, remaining)
                   }
                 } finally {
-                  await reader.cancel().catch(() => undefined)
+                  // Not awaited. Cancelling one copy of a body settles only when the other copy is done too.
+                  void reader.cancel().catch(() => undefined)
                 }
-                const merged = new Uint8Array(total)
-                let offset = 0
-                for (const c of chunks) {
-                  merged.set(c, offset)
-                  offset += c.byteLength
-                }
-                bodySnippet = new TextDecoder().decode(merged)
+                bodyText += decoder.decode()
               } else {
-                bodySnippet = (await cloned.text()).slice(0, this.maxInspectBytes)
+                bodyText = await cloned.text()
               }
-              if (bodySnippet) {
+              if (bodyRules) {
+                if (cut) this.notFullyCheckedCount += 1
+                else this.countIfNotFullyChecked(bodyText.length)
+              }
+              if (bodyText) {
+                const snippet = builtInChecks ? bodyText.slice(0, this.maxInspectBytes) : ''
                 blocked = this.inspectSurface(
-                  `${bodySnippet} ${DoorgooseGuard.safePercentDecode(bodySnippet)}`,
+                  snippet ? `${snippet} ${DoorgooseGuard.safePercentDecode(snippet)}` : '',
                   route,
-                  { ...ruleCtx, body: bodySnippet },
+                  { ...ruleCtx, body: bodyText },
                   { onlyBodyRules: true },
                 )
               }

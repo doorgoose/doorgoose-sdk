@@ -19,8 +19,10 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -36,6 +38,8 @@ const (
 	defaultMaxInspectBytes  = 16384
 	maxBodyContentLength    = 65536
 	maxBundleResponseBytes  = 4 << 20
+	vpatchMaxTextBytes      = 1 << 20
+	vpatchPeekBytes         = 8 << 20
 )
 
 var ed25519SPKIPrefix = []byte{0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00}
@@ -79,6 +83,7 @@ type AIMCPPolicy struct {
 type PolicyBundle struct {
 	BundleVersion   string             `json:"bundleVersion,omitempty"`
 	Revision        int                `json:"revision,omitempty"`
+	PublishedAt     string             `json:"publishedAt,omitempty"`
 	WorkspaceID     string             `json:"workspaceId,omitempty"`
 	GlobalMode      string             `json:"globalMode,omitempty"`
 	FailMode        string             `json:"failMode,omitempty"`
@@ -101,6 +106,7 @@ type Config struct {
 	Endpoint               string        // Defaults to https://app.doorgoose.com/api/v1/guard/ingest
 	PublicKey              string        // Optional base64 Ed25519 public key (raw 32B or SPKI 44B)
 	WorkspaceID            string        // Optional. When set, a signed rule set with another workspaceId is refused.
+	StateDir               string        // Optional folder where the highest accepted rule set revision is kept per workspace and key (defaults to DOORGOOSE_GUARD_STATE_DIR env var)
 	Mode                   string        // "block" | "monitor"
 	FlushInterval          time.Duration // Defaults to 15s
 	HeartbeatInterval      time.Duration // Defaults to 60s
@@ -145,22 +151,27 @@ type bundleFeedResponse struct {
 type Guard struct {
 	Config Config
 
-	mu                  sync.Mutex
-	queue               []telemetryEvent
-	virtualPatches      []VirtualPatchRule
-	hasBundle           bool
-	bundleRevision      int
-	bundleETag          string
-	configuredPublicKey ed25519.PublicKey
-	noKeyWarnOnce       sync.Once
-	consecutiveFailures int
-	circuitOpenUntil    time.Time
-	stopCh              chan struct{}
-	doneCh              chan struct{}
-	closeOnce           sync.Once
-	httpClient          *http.Client
-	cancelCtx           context.Context
-	cancelFn            context.CancelFunc
+	mu                    sync.Mutex
+	bundleMu              sync.Mutex
+	queue                 []telemetryEvent
+	virtualPatches        []VirtualPatchRule
+	hasBundle             bool
+	bundleRevision        *int64
+	bundlePublishedAtMs   *int64
+	bundleETag            string
+	persistedRevisions    map[string]*persistedRevisionState
+	stateWarnedKeys       map[string]struct{}
+	configuredPublicKey   ed25519.PublicKey
+	noKeyWarnOnce         sync.Once
+	consecutiveFailures   int
+	circuitOpenUntil      time.Time
+	stopCh                chan struct{}
+	doneCh                chan struct{}
+	closeOnce             sync.Once
+	httpClient            *http.Client
+	cancelCtx             context.Context
+	cancelFn              context.CancelFunc
+	vpatchNotFullyChecked atomic.Int64
 }
 
 func New(cfg Config) *Guard {
@@ -175,6 +186,11 @@ func New(cfg Config) *Guard {
 	}
 	if strings.TrimSpace(cfg.PublicKey) == "" {
 		cfg.PublicKey = strings.TrimSpace(os.Getenv("DOORGOOSE_GUARD_PUBLIC_KEY"))
+	}
+	if strings.TrimSpace(cfg.StateDir) == "" {
+		cfg.StateDir = strings.TrimSpace(os.Getenv("DOORGOOSE_GUARD_STATE_DIR"))
+	} else {
+		cfg.StateDir = strings.TrimSpace(cfg.StateDir)
 	}
 	if strings.TrimSpace(cfg.Endpoint) == "" {
 		cfg.Endpoint = DefaultEndpoint
@@ -550,7 +566,8 @@ func (g *Guard) applyVerifiedBundle(payload, sig []byte, pub ed25519.PublicKey, 
 		return false
 	}
 	var doc struct {
-		Revision        int               `json:"revision"`
+		Revision        *int64            `json:"revision"`
+		PublishedAt     string            `json:"publishedAt"`
 		WorkspaceID     string            `json:"workspaceId"`
 		VirtualPatches  []json.RawMessage `json:"virtualPatches"`
 		AIMCPGuardrails AIMCPPolicy       `json:"aiMcpGuardrails"`
@@ -558,24 +575,55 @@ func (g *Guard) applyVerifiedBundle(payload, sig []byte, pub ed25519.PublicKey, 
 	if err := json.Unmarshal(payload, &doc); err != nil {
 		return false
 	}
-	if doc.AIMCPGuardrails.ReversibleTokenization || doc.Revision < 0 {
+	if doc.AIMCPGuardrails.ReversibleTokenization {
 		return false
 	}
-	rules := sanitizeVirtualPatches(doc.VirtualPatches)
+	if doc.Revision != nil && *doc.Revision < 0 {
+		return false
+	}
 	if g.Config.WorkspaceID != "" && strings.TrimSpace(doc.WorkspaceID) != g.Config.WorkspaceID {
 		return false
 	}
+	rules := sanitizeVirtualPatches(doc.VirtualPatches)
+	incomingRev := doc.Revision
+	incomingPubMs := parsePublishedAtMs(doc.PublishedAt)
+
+	g.bundleMu.Lock()
+	defer g.bundleMu.Unlock()
+
+	var stateKey string
+	var persisted *persistedRevisionState
+	if g.Config.StateDir != "" {
+		stateKey = resolveStateKey(g.Config.WorkspaceID, doc.WorkspaceID, g.Config.Key, pub)
+		if stateKey != "" {
+			persisted = g.loadPersistedRevisionLocked(stateKey)
+		}
+	}
 
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.hasBundle && doc.Revision < g.bundleRevision {
+	isOlder := g.isOlderBundleInMemoryLocked(incomingRev, incomingPubMs) ||
+		(persisted != nil && isBundleOlderThan(incomingRev, incomingPubMs, persisted.Revision, persisted.PublishedAtMs))
+	if isOlder {
+		g.mu.Unlock()
 		return false
 	}
 	g.virtualPatches = rules
 	g.hasBundle = true
-	g.bundleRevision = doc.Revision
+	if incomingRev != nil {
+		v := *incomingRev
+		g.bundleRevision = &v
+	}
+	if incomingPubMs != nil {
+		v := *incomingPubMs
+		g.bundlePublishedAtMs = &v
+	}
 	if newETag != "" {
 		g.bundleETag = newETag
+	}
+	g.mu.Unlock()
+
+	if g.Config.StateDir != "" && stateKey != "" {
+		g.savePersistedRevisionLocked(stateKey, incomingRev, incomingPubMs, persisted)
 	}
 	return true
 }
@@ -651,14 +699,102 @@ func matchRouteGlob(glob, route string) bool {
 	if cleanGlob == "" {
 		return false
 	}
-	pathOnly := strings.TrimSpace(route)
-	if idx := strings.IndexByte(pathOnly, ' '); idx >= 0 {
-		pathOnly = strings.TrimSpace(pathOnly[idx+1:])
+	// The route is a path already (query cut by requestRoute), so a space, ? or # in it is plain text.
+	return matchSafeWildcard(cleanGlob, strings.TrimSpace(route), true)
+}
+
+// stripPathParams removes ";..." parts from every segment of a raw path, without decoding it.
+func stripPathParams(p string) string {
+	segs := strings.Split(p, "/")
+	for i, s := range segs {
+		if semi := strings.IndexByte(s, ';'); semi >= 0 {
+			segs[i] = s[:semi]
+		}
 	}
-	if qIdx := strings.IndexByte(pathOnly, '?'); qIdx >= 0 {
-		pathOnly = pathOnly[:qIdx]
+	return strings.Join(segs, "/")
+}
+
+// routeForms holds the forms of one request that route rules are matched against.
+type routeForms struct {
+	method  string
+	raw     string
+	cleaned string
+	// rawPaths are matched with matchRouteGlob. The query is already cut.
+	rawPaths []string
+	// cleanPaths are decoded forms, matched as plain text, so a decoded ? or space stays part of the path.
+	cleanPaths []string
+}
+
+// pathForms returns p, and p without its final slash when it has one.
+func pathForms(p string) []string {
+	if len(p) > 1 && strings.HasSuffix(p, "/") {
+		return []string{p, strings.TrimSuffix(p, "/")}
 	}
-	return matchSafeWildcard(cleanGlob, pathOnly, true)
+	return []string{p}
+}
+
+// requestRoute returns the method, the raw path, the cleaned path and every form a route glob is matched against.
+func requestRoute(route string, ctx RequestContext) routeForms {
+	routeMethod := strings.TrimSpace(ctx.Method)
+	routePath := strings.TrimSpace(ctx.Path)
+	rawRoute := strings.TrimSpace(route)
+	// Text that starts with "/" is a path, so its spaces are part of the path and no method is cut from it.
+	if !strings.HasPrefix(rawRoute, "/") {
+		if spaceIdx := strings.IndexByte(rawRoute, ' '); spaceIdx >= 0 {
+			if routeMethod == "" {
+				routeMethod = strings.TrimSpace(rawRoute[:spaceIdx])
+			}
+			rawRoute = strings.TrimSpace(rawRoute[spaceIdx+1:])
+		}
+	}
+	if routePath == "" {
+		// Only a raw route string can still carry a query. A path given by the caller is used as it is.
+		routePath = rawRoute
+		if qIdx := strings.IndexByte(routePath, '?'); qIdx >= 0 {
+			routePath = routePath[:qIdx]
+		}
+	}
+	cleaned := cleanRoutePath(routePath)
+	forms := routeForms{method: routeMethod, raw: routePath, cleaned: cleaned}
+	forms.rawPaths = pathForms(routePath)
+	forms.cleanPaths = append(pathForms(cleaned), pathForms(cleanRoutePathWith(routePath, true))...)
+	return forms
+}
+
+// ruleTarget returns the lowercase target of a rule, where an unset target means the path.
+func ruleTarget(rule VirtualPatchRule) string {
+	target := strings.ToLower(strings.TrimSpace(rule.Target))
+	if target == "" && !rule.explicitEmptyTarget {
+		target = "path"
+	}
+	return target
+}
+
+// ruleMatchesRequest reports whether a rule's service, method and route glob match a request.
+// The glob is matched against every path form. Pattern and target are not checked here.
+func (g *Guard) ruleMatchesRequest(rule VirtualPatchRule, rf routeForms) bool {
+	if strings.TrimSpace(rule.RouteGlob) == "" {
+		return false
+	}
+	svc := strings.TrimSpace(g.Config.Service)
+	if rule.Service != "" && rule.Service != "*" && rule.Service != svc {
+		return false
+	}
+	ruleMethod := strings.TrimSpace(rule.Method)
+	if ruleMethod != "" && ruleMethod != "*" && (rf.method == "" || !strings.EqualFold(ruleMethod, rf.method)) {
+		return false
+	}
+	for _, p := range rf.rawPaths {
+		if matchRouteGlob(rule.RouteGlob, p) {
+			return true
+		}
+	}
+	for _, p := range rf.cleanPaths {
+		if matchSafeWildcard(rule.RouteGlob, p, true) {
+			return true
+		}
+	}
+	return false
 }
 
 // EvaluateVirtualPatch evaluates active workspace protection rules against a request context.
@@ -670,67 +806,51 @@ func (g *Guard) EvaluateVirtualPatch(route string, ctx RequestContext, onlyBodyR
 		return Decision{}, false
 	}
 	start := time.Now()
-	svc := strings.TrimSpace(g.Config.Service)
-	limit := g.Config.MaxInspectBytes
-
-	routeMethod := strings.TrimSpace(ctx.Method)
-	routePath := strings.TrimSpace(ctx.Path)
-	if spaceIdx := strings.IndexByte(route, ' '); spaceIdx >= 0 {
-		if routeMethod == "" {
-			routeMethod = strings.TrimSpace(route[:spaceIdx])
-		}
-		if routePath == "" {
-			routePath = strings.TrimSpace(route[spaceIdx+1:])
-		}
-	} else if routePath == "" {
-		routePath = strings.TrimSpace(route)
-	}
-	if qIdx := strings.IndexByte(routePath, '?'); qIdx >= 0 {
-		routePath = routePath[:qIdx]
-	}
-
+	rf := requestRoute(route, ctx)
 	for _, rule := range rules {
-		if strings.TrimSpace(rule.RouteGlob) == "" {
-			continue
-		}
-		if rule.Service != "" && rule.Service != "*" && rule.Service != svc {
-			continue
-		}
-		ruleMethod := strings.TrimSpace(rule.Method)
-		if ruleMethod != "" && ruleMethod != "*" && (routeMethod == "" || !strings.EqualFold(ruleMethod, routeMethod)) {
+		if !g.ruleMatchesRequest(rule, rf) {
 			continue
 		}
 		rulePattern := strings.TrimSpace(rule.Pattern)
-		target := strings.ToLower(strings.TrimSpace(rule.Target))
-		if target == "" && !rule.explicitEmptyTarget {
-			target = "path"
-		}
+		target := ruleTarget(rule)
 		if onlyBodyRules && (rulePattern == "" || target != "body") {
-			continue
-		}
-		if !matchRouteGlob(rule.RouteGlob, routePath) {
 			continue
 		}
 		if rulePattern != "" {
 			if !isSafeWildcardValue(rulePattern, maxRulePatternLength) {
 				continue
 			}
-			var surface string
+			var surfaces []string
 			switch target {
 			case "path":
-				surface = inspectSurface(routePath, limit)
+				surfaces = g.vpatchSurfaces(rf.raw, true)
+				if rf.cleaned != rf.raw {
+					surfaces = append(surfaces, g.vpatchSurfaces(rf.cleaned, true)...)
+				}
+				// Path parameters after ";" are not part of the route, so the pattern is checked without them too.
+				surfaces = append(surfaces, g.vpatchSurfaces(stripPathParams(rf.raw), true)...)
+				surfaces = append(surfaces, g.vpatchSurfaces(cleanRoutePathWith(rf.raw, true), true)...)
 			case "query":
 				if ctx.Query != "" {
-					surface = inspectSurface(ctx.Query, limit)
+					surfaces = g.vpatchSurfaces(ctx.Query, true)
 				}
 			case "header":
-				surface = capInspectText(ctx.Headers, limit)
+				if ctx.Headers != "" {
+					surfaces = g.vpatchSurfaces(ctx.Headers, false)
+				}
 			case "body":
 				if ctx.Body != "" {
-					surface = inspectSurface(ctx.Body, limit)
+					surfaces = g.vpatchSurfaces(ctx.Body, true)
 				}
 			}
-			if surface == "" || !matchSafeWildcard(rulePattern, surface, false) {
+			matched := false
+			for _, surface := range surfaces {
+				if matchSafeWildcard(rulePattern, surface, false) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
 				continue
 			}
 		}
@@ -789,9 +909,7 @@ func (g *Guard) InspectRequest(ctx RequestContext) Decision {
 	}
 	if ctx.Body != "" {
 		bodySnippet := capInspectText(ctx.Body, g.Config.MaxInspectBytes)
-		bodyCtx := ctx
-		bodyCtx.Body = bodySnippet
-		return g.inspectInputWithContext(bodySnippet+" "+lenientPercentDecode(bodySnippet), route, bodyCtx, true)
+		return g.inspectInputWithContext(bodySnippet+" "+lenientPercentDecode(bodySnippet), route, ctx, true)
 	}
 	return Decision{Allowed: true}
 }
@@ -884,6 +1002,9 @@ func fromHexByte(b byte) (byte, bool) {
 // lenientPercentDecode decodes `+` and valid `%XX` sequences without failing on stray `%`
 // characters (up to 2 passes for double-encoded payloads) so malformed `%` cannot bypass inspection.
 func lenientPercentDecode(raw string) string {
+	if !strings.ContainsAny(raw, "%+") {
+		return raw
+	}
 	cur := raw
 	for pass := 0; pass < 2; pass++ {
 		var b strings.Builder
@@ -934,6 +1055,169 @@ func capInspectText(s string, limit int) string {
 func inspectSurface(raw string, limit int) string {
 	s := capInspectText(raw, limit)
 	return s + "\n" + lenientPercentDecode(s)
+}
+
+// vpatchSurfaces returns the texts a rule pattern is matched against. Text above the rule limit
+// is checked as two separate halves, the first and the last, and counted as not fully checked.
+func (g *Guard) vpatchSurfaces(raw string, decode bool) []string {
+	limit := max(vpatchMaxTextBytes, g.Config.MaxInspectBytes)
+	// render returns s, and the decoded form too when decoding changes it. The two are separate texts, not joined.
+	render := func(s string) []string {
+		if !decode {
+			return []string{s}
+		}
+		dec := lenientPercentDecode(s)
+		if dec == s {
+			return []string{s}
+		}
+		return []string{s, dec}
+	}
+	if len(raw) <= limit {
+		return render(raw)
+	}
+	g.vpatchNotFullyChecked.Add(1)
+	half := limit / 2
+	return append(render(raw[:half]), render(raw[len(raw)-half:])...)
+}
+
+// readBodyPrefix reads up to limit bytes of body. The buffer starts at most 64 KB, whatever the declared
+// length, and grows as data arrives, so a declared length alone allocates nothing.
+func readBodyPrefix(body io.Reader, limit, length int64) ([]byte, error) {
+	size := int64(512)
+	if length >= 0 {
+		length = min(length, limit) // So that adding one below can't overflow.
+		size = min(length+1, limit, 64<<10)
+	}
+	buf := make([]byte, 0, size)
+	for int64(len(buf)) < limit {
+		if len(buf) == cap(buf) {
+			// Four times what has arrived, and no more than the body can still need.
+			next := 4 * int64(cap(buf))
+			if length >= int64(len(buf)) {
+				next = min(next, length+1)
+			}
+			next = max(min(next, limit), int64(len(buf))+512)
+			buf = append(make([]byte, 0, next), buf...)
+		}
+		room := buf[len(buf):cap(buf)]
+		if left := limit - int64(len(buf)); int64(len(room)) > left {
+			room = room[:left]
+		}
+		n, err := body.Read(room)
+		buf = buf[:len(buf)+n]
+		if err == io.EOF {
+			return buf, nil
+		}
+		if err != nil {
+			return buf, err
+		}
+	}
+	return buf, nil
+}
+
+// NotFullyCheckedCount returns how many rule texts were longer than the rule limit and were checked only in halves.
+func (g *Guard) NotFullyCheckedCount() int64 {
+	return g.vpatchNotFullyChecked.Load()
+}
+
+// bodyRuleApplies reports whether an active body rule matches this request's service, method and route.
+func (g *Guard) bodyRuleApplies(route string, ctx RequestContext) bool {
+	rf := requestRoute(route, ctx)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, rule := range g.virtualPatches {
+		if ruleTarget(rule) == "body" && strings.TrimSpace(rule.Pattern) != "" && g.ruleMatchesRequest(rule, rf) {
+			return true
+		}
+	}
+	return false
+}
+
+// pathPercentDecode decodes valid %XX sequences only, so + stays a plus in a path.
+func pathPercentDecode(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '%' && i+2 < len(raw) {
+			hi, ok1 := fromHexByte(raw[i+1])
+			lo, ok2 := fromHexByte(raw[i+2])
+			if ok1 && ok2 {
+				b.WriteByte((hi << 4) | lo)
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(raw[i])
+	}
+	return b.String()
+}
+
+// isURLScheme reports whether s is a URL scheme such as http or https.
+func isURLScheme(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		alpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		digit := ch >= '0' && ch <= '9'
+		if i == 0 && !alpha {
+			return false
+		}
+		if !alpha && !digit && ch != '+' && ch != '-' && ch != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// cleanRoutePath drops the query and a scheme://host found at the very start, decodes %XX up to 3 times, joins repeated
+// slashes, resolves . and .. segments, and keeps a trailing slash.
+func cleanRoutePath(raw string) string {
+	return cleanRoutePathWith(raw, false)
+}
+
+// cleanRoutePathWith is cleanRoutePath. With dropParams, each segment is cut at its first ";" before . and .. are resolved.
+func cleanRoutePathWith(raw string, dropParams bool) string {
+	p := strings.TrimSpace(raw)
+	if idx := strings.Index(p, "://"); idx > 0 && isURLScheme(p[:idx]) {
+		rest := p[idx+3:]
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			p = rest[slash:]
+		} else {
+			p = "/"
+		}
+	}
+	for i := 0; i < 3; i++ {
+		next := pathPercentDecode(p)
+		if next == p {
+			break
+		}
+		p = next
+	}
+	trailing := strings.HasSuffix(p, "/")
+	out := make([]string, 0, strings.Count(p, "/")+1)
+	for _, seg := range strings.Split(p, "/") {
+		if dropParams {
+			if semi := strings.IndexByte(seg, ';'); semi >= 0 {
+				seg = seg[:semi]
+			}
+		}
+		switch seg {
+		case "", ".":
+		case "..":
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+		default:
+			out = append(out, seg)
+		}
+	}
+	clean := "/" + strings.Join(out, "/")
+	if trailing && clean != "/" {
+		clean += "/"
+	}
+	return clean
 }
 
 func isInspectableBodyContentType(ct string) bool {
@@ -994,19 +1278,28 @@ func (g *Guard) Middleware(next http.Handler) http.Handler {
 		}
 		if r.Body != nil && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch) {
 			ct := r.Header.Get("Content-Type")
-			if isInspectableBodyContentType(ct) && r.ContentLength <= maxBodyContentLength {
+			bodyRule := isInspectableBodyContentType(ct) && g.bodyRuleApplies(route, reqCtx)
+			if isInspectableBodyContentType(ct) && (bodyRule || r.ContentLength <= maxBodyContentLength) {
 				limit := int64(g.Config.MaxInspectBytes)
 				if limit <= 0 {
 					limit = defaultMaxInspectBytes
 				}
-				peeked, err := io.ReadAll(io.LimitReader(r.Body, limit))
+				if bodyRule {
+					limit = vpatchPeekBytes
+				}
+				peeked, err := readBodyPrefix(r.Body, limit, r.ContentLength)
 				if len(peeked) > 0 {
 					r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peeked), r.Body))
 				}
 				if err == nil && len(peeked) > 0 {
-					bodyStr := string(peeked)
+					// peeked is never changed after this point, so the string can share its memory.
+					bodyStr := unsafe.String(unsafe.SliceData(peeked), len(peeked))
 					reqCtx.Body = bodyStr
-					if dec := g.inspectInputWithContext(bodyStr+" "+lenientPercentDecode(bodyStr), route, reqCtx, true); !dec.Allowed {
+					inspected := capInspectText(bodyStr, g.Config.MaxInspectBytes)
+					if r.ContentLength > maxBodyContentLength {
+						inspected = "" // Large bodies are for signed rules only.
+					}
+					if dec := g.inspectInputWithContext(inspected+" "+lenientPercentDecode(inspected), route, reqCtx, true); !dec.Allowed {
 						writeBlockedResponse(w, g.Config.Service, dec)
 						return
 					}

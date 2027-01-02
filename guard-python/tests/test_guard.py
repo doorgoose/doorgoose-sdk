@@ -6,6 +6,9 @@ import io
 import json
 import logging
 import os
+import shutil
+import stat
+import tempfile
 import threading
 import time
 import unittest
@@ -900,15 +903,93 @@ class TestGuardHardening(unittest.TestCase):
         self.assertFalse(ran)
         self.assertEqual(sent[0]["status"], 403)
 
-    def test_asgi_empty_body_messages_are_capped_and_app_still_sees_the_end(self):
+    def test_asgi_one_byte_chunks_past_1024_messages_are_still_inspected(self):
         g = self._guard()
-        messages = [{"type": "http.request", "body": b"", "more_body": True} for _ in range(5000)]
-        messages.append({"type": "http.request", "body": b"end", "more_body": False})
-        before, seen, sent, ran = _run_asgi(g, messages)
-        self.assertLessEqual(before, 1024)
+        attack = b"a" * 1100 + b" UNION SELECT 1"
+        messages = [{"type": "http.request", "body": bytes([c]), "more_body": i < len(attack) - 1} for i, c in enumerate(attack)]
+        _, _, sent, ran = _run_asgi(g, messages)
+        self.assertFalse(ran)
+        self.assertEqual(sent[0]["status"], 403)
+
+        clean = b"b" * 1100 + b" ok"
+        messages = [{"type": "http.request", "body": bytes([c]), "more_body": i < len(clean) - 1} for i, c in enumerate(clean)]
+        _, seen, sent, ran = _run_asgi(g, messages)
         self.assertTrue(ran)
-        self.assertEqual(seen[-1], b"end")
+        self.assertEqual(b"".join(seen), clean)
         self.assertEqual(sent[0]["status"], 200)
+
+    def test_asgi_empty_body_messages_do_not_hide_an_attack(self):
+        g = self._guard()
+        empties = [{"type": "http.request", "body": b"", "more_body": True} for _ in range(1100)]
+        attack = empties + [{"type": "http.request", "body": b" UNION SELECT 1", "more_body": False}]
+        _, _, sent, ran = _run_asgi(g, attack)
+        self.assertFalse(ran)
+        self.assertEqual(sent[0]["status"], 403)
+
+        clean = empties + [{"type": "http.request", "body": b"end", "more_body": False}]
+        _, seen, sent, ran = _run_asgi(g, clean)
+        self.assertTrue(ran)
+        self.assertEqual(b"".join(seen), b"end")
+        self.assertEqual(sent[0]["status"], 200)
+
+    def test_asgi_disconnect_mid_body_is_replayed_and_not_marked_complete(self):
+        g = self._guard()
+        messages = [{"type": "http.request", "body": b"part", "more_body": True}, {"type": "http.disconnect"}]
+        got = []
+        sent = []
+
+        async def app(scope, app_receive, app_send):
+            while True:
+                msg = await app_receive()
+                got.append(msg)
+                if msg.get("type") != "http.request" or not msg.get("more_body", False):
+                    break
+            await app_send({"type": "http.response.start", "status": 200, "headers": []})
+            await app_send({"type": "http.response.body", "body": b"ok"})
+
+        queue = list(messages)
+
+        async def receive():
+            return queue.pop(0) if queue else {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "method": "POST", "path": "/upload", "query_string": b"", "headers": [(b"content-type", b"text/plain")]}
+        asyncio.run(ASGIGuardMiddleware(app, g)(scope, receive, send))
+        self.assertEqual(got, [{"type": "http.request", "body": b"part", "more_body": True}, {"type": "http.disconnect"}])
+        self.assertEqual(sent[0]["status"], 200)
+
+    def test_shared_path_case_list(self):
+        cases_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "guard-path-cases.json"))
+        with open(cases_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        seed, pub_b64 = _hardening_key("doorgoose-python-path-cases-001")
+        failures = []
+        for index, group in enumerate(data["groups"]):
+            rule = group["rule"]
+            g = DoorgooseGuard(GuardConfig(service="web-api", mode="block", guard_key=""))
+            item = {
+                "patchId": "vp_case",
+                "service": "*",
+                "method": "*",
+                "mode": "block",
+                "routeGlob": rule["routeGlob"],
+                "target": rule["target"],
+                "pattern": rule["pattern"],
+                "responseStatus": 403,
+            }
+            bundle_bytes = json.dumps({"bundleVersion": "path-cases#1", "revision": 9000 + index, "virtualPatches": [item], "aiMcpGuardrails": {"reversibleTokenization": False}}).encode("utf-8")
+            sig_b64 = _b64(_ed_sign(seed, bundle_bytes))
+            if not g.apply_policy_bundle(bundle_bytes, sig_b64, pub_b64):
+                failures.append(f"{group['name']}: bundle refused")
+                continue
+            for case in group["cases"]:
+                dec = g.evaluate_virtual_patch(f"{case['method']} {case['path']}", method=case["method"], path=case["path"], body=case["body"])
+                blocked = dec is not None and not dec.allowed
+                if blocked != case["blocked"]:
+                    failures.append(f"{group['name']}: {case['method']} {case['path']!r} body={case['body']!r} expected blocked={case['blocked']} got {blocked}")
+        self.assertEqual(failures, [], "\n".join(failures))
 
     def test_redirects_are_not_followed_so_the_guard_key_stays_put(self):
         seed, pub_b64 = _hardening_key("redirect")
@@ -957,13 +1038,14 @@ class TestGuardHardening(unittest.TestCase):
         near = g.inspect_request("POST /bounded", "", method="POST", path="/bounded", body="x" * 100 + " select")
         self.assertFalse(near.allowed)
         far = g.inspect_request("POST /bounded", "", method="POST", path="/bounded", body="x" * 600 + " select")
-        self.assertTrue(far.allowed)
+        self.assertFalse(far.allowed)
         big = "a" * 2_000_000
         t0 = time.monotonic()
         self.assertTrue(g.inspect_request("GET /big", big).allowed)
-        self.assertTrue(
+        self.assertFalse(
             g.inspect_request("POST /bounded", "", method="POST", path="/bounded", body=big + " select").allowed
         )
+        self.assertTrue(g.inspect_request("POST /bounded", "", method="POST", path="/bounded", body=big).allowed)
         self.assertLess(time.monotonic() - t0, 2.0)
 
     def test_empty_target_is_skipped_and_absent_target_means_path(self):
@@ -982,6 +1064,481 @@ class TestGuardHardening(unittest.TestCase):
         self.assertFalse(dec.allowed)
         self.assertEqual(dec.rule_id, "vp_absent")
 
+
+class TestGuardRevisionPersistence(unittest.TestCase):
+    def setUp(self):
+        self._dirs = []
+        self._guards = []
+        self._servers = []
+
+    def tearDown(self):
+        for g in self._guards:
+            g.close(timeout=1.0)
+        for srv in self._servers:
+            srv.shutdown()
+            srv.server_close()
+        for d in self._dirs:
+            try:
+                os.chmod(d, 0o755)
+            except OSError:
+                pass
+            shutil.rmtree(d, ignore_errors=True)
+
+    def _tmpdir(self, prefix="dg-py-rev-"):
+        d = tempfile.mkdtemp(prefix=prefix)
+        self._dirs.append(d)
+        return d
+
+    def _guard(self, **extra):
+        settings = {
+            "service": "rev-py",
+            "mode": "block",
+            "guard_key": "",
+            "flush_interval_s": 3600.0,
+            "heartbeat_interval_s": 3600.0,
+            "bundle_refresh_interval_s": 0.0,
+            "bundle_jitter_s": 0.0,
+        }
+        settings.update(extra)
+        g = DoorgooseGuard(GuardConfig(**settings))
+        self._guards.append(g)
+        return g
+
+    def _feed_server(self, get_response):
+        hits = []
+        srv = _serve_routes(
+            {
+                "POST /api/v1/guard/ingest": _ingest_ok,
+                "GET /api/v1/guard/bundle": lambda h: _reply(h, 200, get_response()),
+            },
+            hits,
+        )
+        self._servers.append(srv)
+        return srv.server_address[1], hits
+
+    def test_without_state_dir_nothing_is_written_and_restart_accepts_older_revision(self):
+        seed, pub_b64 = _hardening_key("no-state-dir")
+        rev5 = _bundle_bytes(5, [_vpatch("vp5", "/rev/5")], workspace_id="ws_alpha")
+        rev4 = _bundle_bytes(4, [_vpatch("vp4", "/rev/4")], workspace_id="ws_alpha")
+
+        old_env = os.environ.pop("DOORGOOSE_GUARD_STATE_DIR", None)
+        try:
+            g1 = self._guard(workspace_id="ws_alpha", public_key=pub_b64)
+            self.assertTrue(g1.apply_policy_bundle(rev5, _b64(_ed_sign(seed, rev5)), pub_b64))
+
+            g2 = self._guard(workspace_id="ws_alpha", public_key=pub_b64)
+            self.assertTrue(g2.apply_policy_bundle(rev4, _b64(_ed_sign(seed, rev4)), pub_b64))
+            self.assertFalse(g2.inspect_request("GET /rev/4").allowed)
+        finally:
+            if old_env is not None:
+                os.environ["DOORGOOSE_GUARD_STATE_DIR"] = old_env
+
+    def test_state_dir_and_env_var_refuse_older_revision_after_restart_and_write_mode_0600(self):
+        seed, pub_b64 = _hardening_key("state-dir-env")
+        state_dir = self._tmpdir()
+        rev5 = _bundle_bytes(5, [_vpatch("vp5", "/rev/5")], workspace_id="ws_alpha")
+        rev4 = _bundle_bytes(4, [_vpatch("vp4", "/rev/4")], workspace_id="ws_alpha")
+        current = {"body": _signed_feed(seed, rev5, pub_b64)}
+        port, _ = self._feed_server(lambda: current["body"])
+
+        g1 = self._guard(
+            guard_key="dg_guard_secret_never_stored",
+            ingest_url=f"http://127.0.0.1:{port}/api/v1/guard/ingest",
+            workspace_id="ws_alpha",
+            public_key=pub_b64,
+            state_dir=state_dir,
+        )
+        self.assertTrue(g1.refresh_bundle())
+        self.assertFalse(g1.inspect_request("GET /rev/5").allowed)
+
+        entries = os.listdir(state_dir)
+        self.assertEqual(len(entries), 1, entries)
+        file_path = os.path.join(state_dir, entries[0])
+        self.assertEqual(stat.S_IMODE(os.stat(file_path).st_mode), 0o600)
+        with open(file_path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+        self.assertNotIn("dg_guard_secret_never_stored", raw)
+        parsed = json.loads(raw)
+        self.assertEqual(parsed["version"], 1)
+        self.assertEqual(parsed["revision"], 5)
+
+        current["body"] = _signed_feed(seed, rev4, pub_b64)
+        old_env = os.environ.get("DOORGOOSE_GUARD_STATE_DIR")
+        os.environ["DOORGOOSE_GUARD_STATE_DIR"] = state_dir
+        try:
+            g2 = self._guard(
+                guard_key="dg_guard_secret_never_stored",
+                ingest_url=f"http://127.0.0.1:{port}/api/v1/guard/ingest",
+                workspace_id="ws_alpha",
+                public_key=pub_b64,
+            )
+            self.assertFalse(g2.refresh_bundle())
+            self.assertTrue(g2.inspect_request("GET /rev/4").allowed)
+        finally:
+            if old_env is None:
+                os.environ.pop("DOORGOOSE_GUARD_STATE_DIR", None)
+            else:
+                os.environ["DOORGOOSE_GUARD_STATE_DIR"] = old_env
+
+    def test_restart_accepts_equal_and_newer_revision_then_refuses_old_revision(self):
+        seed, pub_b64 = _hardening_key("equal-newer")
+        state_dir = self._tmpdir()
+        rev5 = _bundle_bytes(5, [_vpatch("vp5", "/rev/5")], workspace_id="ws_alpha")
+        rev6 = _bundle_bytes(6, [_vpatch("vp6", "/rev/6")], workspace_id="ws_alpha")
+
+        g1 = self._guard(workspace_id="ws_alpha", public_key=pub_b64, state_dir=state_dir)
+        self.assertTrue(g1.apply_policy_bundle(rev5, _b64(_ed_sign(seed, rev5)), pub_b64))
+
+        g2 = self._guard(workspace_id="ws_alpha", public_key=pub_b64, state_dir=state_dir)
+        self.assertTrue(g2.apply_policy_bundle(rev5, _b64(_ed_sign(seed, rev5)), pub_b64))
+        self.assertFalse(g2.inspect_request("GET /rev/5").allowed)
+        self.assertTrue(g2.apply_policy_bundle(rev6, _b64(_ed_sign(seed, rev6)), pub_b64))
+        self.assertFalse(g2.inspect_request("GET /rev/6").allowed)
+        self.assertTrue(g2.inspect_request("GET /rev/5").allowed)
+
+        entries = os.listdir(state_dir)
+        self.assertEqual(len(entries), 1)
+        with open(os.path.join(state_dir, entries[0]), "r", encoding="utf-8") as fh:
+            self.assertEqual(json.loads(fh.read())["revision"], 6)
+
+        g3 = self._guard(workspace_id="ws_alpha", public_key=pub_b64, state_dir=state_dir)
+        self.assertFalse(g3.apply_policy_bundle(rev5, _b64(_ed_sign(seed, rev5)), pub_b64))
+        self.assertTrue(g3.apply_policy_bundle(rev6, _b64(_ed_sign(seed, rev6)), pub_b64))
+
+    def test_wrong_signature_and_wrong_workspace_do_not_write_anything(self):
+        seed, pub_b64 = _hardening_key("bad-sig-ws")
+        other_seed, _ = _hardening_key("other-signer")
+        parent = self._tmpdir()
+        state_dir = os.path.join(parent, "not-created-yet")
+
+        g = self._guard(workspace_id="ws_alpha", public_key=pub_b64, state_dir=state_dir)
+        bad_sig_doc = _bundle_bytes(99, [_vpatch("vp99", "/rev/99")], workspace_id="ws_alpha")
+        self.assertFalse(g.apply_policy_bundle(bad_sig_doc, _b64(_ed_sign(other_seed, bad_sig_doc)), pub_b64))
+        self.assertFalse(os.path.exists(state_dir))
+
+        other_ws_doc = _bundle_bytes(99, [_vpatch("vp99", "/rev/99")], workspace_id="ws_beta")
+        self.assertFalse(g.apply_policy_bundle(other_ws_doc, _b64(_ed_sign(seed, other_ws_doc)), pub_b64))
+        self.assertFalse(os.path.exists(state_dir))
+
+        valid_doc = _bundle_bytes(5, [_vpatch("vp5", "/rev/5")], workspace_id="ws_alpha")
+        self.assertTrue(g.apply_policy_bundle(valid_doc, _b64(_ed_sign(seed, valid_doc)), pub_b64))
+        self.assertEqual(len(os.listdir(state_dir)), 1)
+
+        # Wrong signature after valid bundle must not overwrite state file.
+        higher_bad = _bundle_bytes(100, [_vpatch("vp100", "/rev/100")], workspace_id="ws_alpha")
+        self.assertFalse(g.apply_policy_bundle(higher_bad, _b64(_ed_sign(other_seed, higher_bad)), pub_b64))
+        file_path = os.path.join(state_dir, os.listdir(state_dir)[0])
+        with open(file_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.loads(fh.read())["revision"], 5)
+
+    def test_two_workspaces_share_state_dir_independently(self):
+        seed, pub_b64 = _hardening_key("two-ws")
+        state_dir = self._tmpdir()
+        a10 = _bundle_bytes(10, [_vpatch("vpa10", "/a/10")], workspace_id="ws_alpha")
+        a9 = _bundle_bytes(9, [_vpatch("vpa9", "/a/9")], workspace_id="ws_alpha")
+        b2 = _bundle_bytes(2, [_vpatch("vpb2", "/b/2")], workspace_id="ws_beta")
+        b1 = _bundle_bytes(1, [_vpatch("vpb1", "/b/1")], workspace_id="ws_beta")
+
+        ga1 = self._guard(workspace_id="ws_alpha", public_key=pub_b64, state_dir=state_dir)
+        gb1 = self._guard(workspace_id="ws_beta", public_key=pub_b64, state_dir=state_dir)
+        self.assertTrue(ga1.apply_policy_bundle(a10, _b64(_ed_sign(seed, a10)), pub_b64))
+        self.assertTrue(gb1.apply_policy_bundle(b2, _b64(_ed_sign(seed, b2)), pub_b64))
+
+        files = os.listdir(state_dir)
+        self.assertEqual(len(files), 2)
+        for name in files:
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(state_dir, name)).st_mode), 0o600)
+
+        ga2 = self._guard(workspace_id="ws_alpha", public_key=pub_b64, state_dir=state_dir)
+        gb2 = self._guard(workspace_id="ws_beta", public_key=pub_b64, state_dir=state_dir)
+        self.assertFalse(ga2.apply_policy_bundle(a9, _b64(_ed_sign(seed, a9)), pub_b64))
+        self.assertTrue(ga2.apply_policy_bundle(a10, _b64(_ed_sign(seed, a10)), pub_b64))
+        self.assertFalse(gb2.apply_policy_bundle(b1, _b64(_ed_sign(seed, b1)), pub_b64))
+        self.assertTrue(gb2.apply_policy_bundle(b2, _b64(_ed_sign(seed, b2)), pub_b64))
+
+    def test_broken_unreadable_and_symlink_state_file_warns_once_and_recovers(self):
+        seed, pub_b64 = _hardening_key("broken-state")
+        state_dir = self._tmpdir()
+        rev5 = _bundle_bytes(5, [_vpatch("vp5", "/rev/5")], workspace_id="ws_alpha")
+        rev3 = _bundle_bytes(3, [_vpatch("vp3", "/rev/3")], workspace_id="ws_alpha")
+        rev2 = _bundle_bytes(2, [_vpatch("vp2", "/rev/2")], workspace_id="ws_alpha")
+
+        collector = _WarningCollector()
+        log = logging.getLogger("doorgoose_guard")
+        log.addHandler(collector)
+        try:
+            g1 = self._guard(workspace_id="ws_alpha", public_key=pub_b64, state_dir=state_dir)
+            self.assertTrue(g1.apply_policy_bundle(rev5, _b64(_ed_sign(seed, rev5)), pub_b64))
+            file_path = os.path.join(state_dir, os.listdir(state_dir)[0])
+
+            # Broken JSON warns once, accepts rev 3, repairs file, then refuses rev 2.
+            with open(file_path, "w", encoding="utf-8") as fh:
+                fh.write("{not-valid-json")
+            collector.messages.clear()
+            g2 = self._guard(workspace_id="ws_alpha", public_key=pub_b64, state_dir=state_dir)
+            self.assertTrue(g2.apply_policy_bundle(rev3, _b64(_ed_sign(seed, rev3)), pub_b64))
+            self.assertFalse(g2.apply_policy_bundle(rev2, _b64(_ed_sign(seed, rev2)), pub_b64))
+            self.assertEqual(len(collector.messages), 1)
+            self.assertFalse(g2.inspect_request("GET /rev/3").allowed)
+            with open(file_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(json.loads(fh.read())["revision"], 3)
+
+            # Unreadable file (0000) warns once and recovers atomically.
+            if os.geteuid() != 0:
+                os.chmod(file_path, 0o000)
+                collector.messages.clear()
+                g3 = self._guard(workspace_id="ws_alpha", public_key=pub_b64, state_dir=state_dir)
+                self.assertTrue(g3.apply_policy_bundle(rev2, _b64(_ed_sign(seed, rev2)), pub_b64))
+                self.assertEqual(len(collector.messages), 1)
+                self.assertEqual(stat.S_IMODE(os.stat(file_path).st_mode), 0o600)
+                with open(file_path, "r", encoding="utf-8") as fh:
+                    self.assertEqual(json.loads(fh.read())["revision"], 2)
+
+            # Symlink at state file path is not followed on read and is replaced atomically on write.
+            if hasattr(os, "O_NOFOLLOW"):
+                target_file = os.path.join(self._tmpdir(), "outside-target.json")
+                with open(target_file, "w", encoding="utf-8") as fh:
+                    fh.write('{"version":1,"revision":99}\n')
+                os.unlink(file_path)
+                os.symlink(target_file, file_path)
+                collector.messages.clear()
+                g4 = self._guard(workspace_id="ws_alpha", public_key=pub_b64, state_dir=state_dir)
+                self.assertTrue(g4.apply_policy_bundle(rev2, _b64(_ed_sign(seed, rev2)), pub_b64))
+                self.assertEqual(len(collector.messages), 1)
+                self.assertFalse(os.path.islink(file_path))
+                with open(target_file, "r", encoding="utf-8") as fh:
+                    self.assertEqual(json.loads(fh.read())["revision"], 99)
+                with open(file_path, "r", encoding="utf-8") as fh:
+                    self.assertEqual(json.loads(fh.read())["revision"], 2)
+        finally:
+            log.removeHandler(collector)
+
+    def test_unwritable_state_dir_warns_once_and_keeps_enforcing_in_memory(self):
+        seed, pub_b64 = _hardening_key("unwritable-dir")
+        state_dir = self._tmpdir()
+        rev5 = _bundle_bytes(5, [_vpatch("vp5", "/rev/5")], workspace_id="ws_alpha")
+        rev4 = _bundle_bytes(4, [_vpatch("vp4", "/rev/4")], workspace_id="ws_alpha")
+        rev6 = _bundle_bytes(6, [_vpatch("vp6", "/rev/6")], workspace_id="ws_alpha")
+
+        collector = _WarningCollector()
+        log = logging.getLogger("doorgoose_guard")
+        log.addHandler(collector)
+        os.chmod(state_dir, 0o555)
+        try:
+            g = self._guard(workspace_id="ws_alpha", public_key=pub_b64, state_dir=state_dir)
+            self.assertTrue(g.apply_policy_bundle(rev5, _b64(_ed_sign(seed, rev5)), pub_b64))
+            self.assertFalse(g.inspect_request("GET /rev/5").allowed)
+            self.assertFalse(g.apply_policy_bundle(rev4, _b64(_ed_sign(seed, rev4)), pub_b64))
+            self.assertTrue(g.apply_policy_bundle(rev6, _b64(_ed_sign(seed, rev6)), pub_b64))
+            self.assertFalse(g.inspect_request("GET /rev/6").allowed)
+            if os.geteuid() != 0:
+                self.assertEqual(len(collector.messages), 1)
+        finally:
+            os.chmod(state_dir, 0o755)
+            log.removeHandler(collector)
+
+    def test_concurrent_threads_preserve_highest_revision(self):
+        seed, pub_b64 = _hardening_key("threads")
+        state_dir = self._tmpdir()
+        bundles = [
+            (_bundle_bytes(rev, [_vpatch(f"vp{rev}", f"/rev/{rev}")], workspace_id="ws_alpha"), rev)
+            for rev in range(1, 21)
+        ]
+        signed = [(doc, _b64(_ed_sign(seed, doc)), rev) for doc, rev in bundles]
+        g = self._guard(workspace_id="ws_alpha", public_key=pub_b64, state_dir=state_dir)
+
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def worker(items):
+            try:
+                barrier.wait(timeout=2.0)
+                for doc, sig, _rev in items:
+                    g.apply_policy_bundle(doc, sig, pub_b64)
+            except Exception as exc:
+                errors.append(exc)
+
+        even = signed[0::2]
+        odd = list(reversed(signed[1::2]))
+        t1 = threading.Thread(target=worker, args=(even,))
+        t2 = threading.Thread(target=worker, args=(odd,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        self.assertEqual(errors, [])
+
+        entries = os.listdir(state_dir)
+        self.assertEqual(len(entries), 1)
+        with open(os.path.join(state_dir, entries[0]), "r", encoding="utf-8") as fh:
+            self.assertEqual(json.loads(fh.read())["revision"], 20)
+        self.assertFalse(g.inspect_request("GET /rev/20").allowed)
+        self.assertTrue(g.inspect_request("GET /rev/19").allowed)
+
+    def test_state_filename_and_published_at_match_javascript_guard(self):
+        seed, pub_b64 = _hardening_key("js-compat")
+        raw_pub = base64.b64decode(pub_b64)
+        spki_prefix = bytes([0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00])
+        spki_b64 = _b64(spki_prefix + raw_pub)
+
+        state_dir = self._tmpdir()
+        doc = json.dumps(
+            {
+                "bundleVersion": "v5",
+                "revision": 5,
+                "workspaceId": "ws_alpha",
+                "publishedAt": "2027-01-02T00:00:00Z",
+                "virtualPatches": [_vpatch("vp5", "/compat/5")],
+                "aiMcpGuardrails": {"reversibleTokenization": False},
+            }
+        ).encode("utf-8")
+
+        g1 = self._guard(workspace_id="ws_alpha", public_key=spki_b64, state_dir=state_dir)
+        self.assertTrue(g1.apply_policy_bundle(doc, _b64(_ed_sign(seed, doc)), spki_b64))
+
+        expected_digest = hashlib.sha256(f'["v1","ws_alpha","{pub_b64}"]'.encode("utf-8")).hexdigest()[:32]
+        expected_name = f"guard-revision-{expected_digest}.json"
+        self.assertEqual(os.listdir(state_dir), [expected_name])
+        with open(os.path.join(state_dir, expected_name), "r", encoding="utf-8") as fh:
+            data = json.loads(fh.read())
+        self.assertEqual(data, {"version": 1, "revision": 5, "publishedAtMs": 1798848000000})
+
+        # Same revision with an older publishedAt is refused after restart.
+        older_pub = json.dumps(
+            {
+                "bundleVersion": "v5",
+                "revision": 5,
+                "workspaceId": "ws_alpha",
+                "publishedAt": "2027-01-01T23:59:59Z",
+                "virtualPatches": [_vpatch("vp5_old", "/compat/old")],
+                "aiMcpGuardrails": {"reversibleTokenization": False},
+            }
+        ).encode("utf-8")
+        g2 = self._guard(workspace_id="ws_alpha", public_key=pub_b64, state_dir=state_dir)
+        self.assertFalse(g2.apply_policy_bundle(older_pub, _b64(_ed_sign(seed, older_pub)), pub_b64))
+        self.assertTrue(g2.inspect_request("GET /compat/old").allowed)
+
+
+class TestVpatchHoles(unittest.TestCase):
+    def _guard(self, patches):
+        seed, pub_b64 = _hardening_key("vpatch-holes")
+        doc = _bundle_bytes(1, patches)
+        g = DoorgooseGuard(GuardConfig(service="py-api", mode="block", guard_key=""))
+        self.assertTrue(g.apply_policy_bundle(doc, _b64(_ed_sign(seed, doc)), pub_b64))
+        return g
+
+    def test_body_rule_blocks_behind_20kb_and_700kb_filler(self):
+        g = self._guard([_vpatch("vp_body", "/upload", target="body", pattern="EVILMARK")])
+        try:
+            for filler in (20 * 1024, 700 * 1024):
+                body = ("a" * filler) + " EVILMARK"
+                dec = g.inspect_request("POST /upload", "", method="POST", path="/upload", body=body, only_body_rules=True)
+                self.assertFalse(dec.allowed, filler)
+                self.assertEqual(dec.rule_id, "vp_body")
+            self.assertTrue(g.inspect_request("POST /upload", "", method="POST", path="/upload", body="a" * 20000, only_body_rules=True).allowed)
+        finally:
+            g.close(timeout=1.0)
+
+    def test_wsgi_middleware_blocks_body_rule_behind_filler(self):
+        g = self._guard([_vpatch("vp_body", "/upload", target="body", pattern="EVILMARK")])
+        try:
+            for filler in (20 * 1024, 700 * 1024):
+                calls = []
+                def app(environ, start_response):
+                    calls.append(True)
+                    start_response("200 OK", [])
+                    return [b"ok"]
+                seen = {}
+                def start(status, headers):
+                    seen["status"] = status
+                payload = ("a" * filler + " EVILMARK").encode("utf-8")
+                WSGIGuardMiddleware(app, g)(_wsgi_environ("/upload", io.BytesIO(payload)), start)
+                self.assertTrue(seen["status"].startswith("403"), filler)
+                self.assertEqual(calls, [])
+            seen = {}
+            calls = []
+            WSGIGuardMiddleware(app, g)(_wsgi_environ("/upload", io.BytesIO(b"clean body")), start)
+            self.assertTrue(seen["status"].startswith("200"))
+            self.assertEqual(calls, [True])
+        finally:
+            g.close(timeout=1.0)
+
+    def test_body_rule_on_one_route_does_not_make_large_requests_elsewhere_read(self):
+        g = self._guard([_vpatch("vp_upload", "/upload", target="body", pattern="EVILMARK")])
+        try:
+            body = b"a" * 200000
+            rec = _RecordingInput(body)
+            seen = {}
+            status = {}
+
+            def app(environ, start_response):
+                seen["before"] = list(rec.sizes)
+                seen["body"] = environ["wsgi.input"].read()
+                start_response("200 OK", [])
+                return [b"ok"]
+
+            environ = _wsgi_environ("/other", rec)
+            environ["CONTENT_LENGTH"] = str(len(body))
+            WSGIGuardMiddleware(app, g)(environ, lambda s, h: status.update(code=s))
+            self.assertTrue(status["code"].startswith("200"))
+            self.assertEqual(seen["before"], [])
+            self.assertEqual(seen["body"], body)
+        finally:
+            g.close(timeout=1.0)
+
+    def test_admin_export_with_trailing_slash_or_path_params_is_blocked(self):
+        g = self._guard([_vpatch("vp_export", "/api/admin/export")])
+        try:
+            for raw in ("/api/admin/export", "/api/admin/export/", "/api/admin;x/export", "/api/admin;x/export/"):
+                dec = g.inspect_request("GET " + raw, "")
+                self.assertFalse(dec.allowed, raw)
+                self.assertEqual(dec.rule_id, "vp_export")
+            self.assertTrue(g.inspect_request("GET /api/admin/exports", "").allowed)
+        finally:
+            g.close(timeout=1.0)
+
+    def test_decoded_question_mark_and_space_are_path_text_not_cut_points(self):
+        cases = [
+            ("/api/admin", "/api/a%3F/../admin", True),
+            ("/api/q", "/api/q%3F/other", False),
+            ("/admin*", "/x%20/admin/page", False),
+        ]
+        for glob, raw, blocked in cases:
+            g = self._guard([_vpatch("vp_cut", glob)])
+            try:
+                dec = g.inspect_request("GET " + raw, "")
+                self.assertEqual(not dec.allowed, blocked, (glob, raw))
+            finally:
+                g.close(timeout=1.0)
+
+    def test_large_body_rule_check_does_not_copy_the_body_per_rule(self):
+        import tracemalloc
+
+        g = self._guard([_vpatch("vp_big", "/upload", target="body", pattern="EVILMARK")])
+        try:
+            body = "a" * (900 * 1024)
+            tracemalloc.start()
+            try:
+                tracemalloc.reset_peak()
+                hit = g.evaluate_virtual_patch("POST /upload", method="POST", path="/upload", body=body, only_body_rules=True)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertIsNone(hit)
+            self.assertLess(peak, 1.5 * 1024 * 1024, peak)
+        finally:
+            g.close(timeout=1.0)
+
+    def test_route_variants_are_blocked_and_ordinary_request_passes(self):
+        g = self._guard([_vpatch("vp_route", "/api/x")])
+        try:
+            for raw in ("/api/%2e/x", "/api//x", "/api/a/../x", "/api%2Fx", "/api%252Fx", "/api/x"):
+                dec = g.inspect_request("GET " + raw, "")
+                self.assertFalse(dec.allowed, raw)
+                self.assertEqual(dec.rule_id, "vp_route")
+            self.assertTrue(g.inspect_request("GET /api/ok", "").allowed)
+        finally:
+            g.close(timeout=1.0)
 
 
 if __name__ == "__main__":

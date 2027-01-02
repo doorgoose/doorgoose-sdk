@@ -19,9 +19,13 @@
 # weak-reference flush hook.
 
 require 'digest'
+require 'fileutils'
 require 'json'
 require 'net/http'
+require 'securerandom'
+require 'set'
 require 'stringio'
+require 'time'
 require 'timeout'
 require 'uri'
 require 'weakref'
@@ -44,9 +48,13 @@ unless defined?(DoorgooseGuardMiddleware)
     MAX_BODY_CONTENT_LENGTH   = 65_536
     MAX_BUNDLE_RESPONSE_BYTES = 4 * 1024 * 1024
     MAX_INGEST_RESPONSE_BYTES = 64 * 1024
+    MAX_STATE_FILE_BYTES      = 64 * 1024
     MAX_CHECKED_TEXT_BYTES    = 16_384
+    VPATCH_MIN_TEXT_BYTES     = 1_048_576
+    VPATCH_BODY_MAX_BYTES     = 8 * 1_048_576
     FLUSH_CALL_TIMEOUT_S      = 5.0
     SDK_RUNTIME               = 'guard-ruby'
+    ED25519_SPKI_PREFIX       = [0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00].pack('C*').freeze
 
     class BodyLimitError < StandardError; end
 
@@ -55,7 +63,7 @@ unless defined?(DoorgooseGuardMiddleware)
       READ_PIECE_BYTES = 65_536
 
       def initialize(head, source)
-        @head = head.b
+        @head = head.encoding == Encoding::BINARY ? head : head.b
         @source = source
         @io = nil
       end
@@ -172,6 +180,86 @@ unless defined?(DoorgooseGuardMiddleware)
         value.to_s.b.byteslice(0, MAX_CHECKED_TEXT_BYTES).force_encoding(Encoding::UTF_8).scrub
       end
 
+      # Splits text for the rules. Text within the limit is one part. Longer text becomes
+      # its first and last half-limit bytes, as two separate parts.
+      def rule_text_parts(value, limit)
+        bytes = value.to_s
+        return [[utf8_scrub_bytes(bytes)], false] if bytes.bytesize <= limit
+
+        half = limit / 2
+        [[utf8_scrub_bytes(bytes.byteslice(0, half)), utf8_scrub_bytes(bytes.byteslice(bytes.bytesize - half, half))], true]
+      end
+
+      # One copy of the bytes as UTF-8. Text that is already valid UTF-8 is not scrubbed into a second copy.
+      def utf8_scrub_bytes(bytes)
+        text = bytes.b.force_encoding(Encoding::UTF_8)
+        text.valid_encoding? ? text : text.scrub
+      end
+
+      # The surfaces to match: each non-empty part, then its percent-decoded copy when decoding changes it.
+      # They are separate strings. The decoder runs only on text with a % or a +.
+      def rule_surfaces(value, limit, decode:)
+        parts, _cut = rule_text_parts(value, limit)
+        surfaces = []
+        parts.each do |part|
+          next if part.empty?
+
+          surfaces << part
+          next unless decode && (part.include?('%') || part.include?('+'))
+
+          decoded = lenient_percent_decode(part)
+          surfaces << decoded unless decoded == part
+        end
+        surfaces
+      end
+
+      def unescape_path_once(text)
+        text.b.gsub(/%(\h\h)/) { [Regexp.last_match(1).hex].pack('C') }.force_encoding(Encoding::UTF_8).scrub
+      end
+
+      # Cleaned route path: no scheme and host, decoded up to 3 times, slashes joined,
+      # dot segments resolved, trailing slash kept.
+      def clean_route_path(raw)
+        s = raw.to_s.strip
+        s = s.split(' ', 2)[1].to_s.strip if !s.start_with?('/') && s.include?(' ')
+        s = s.sub(%r{\A[a-zA-Z][a-zA-Z0-9+.\-]*://[^/]*}, '')
+        3.times do
+          nxt = unescape_path_once(s)
+          break if nxt == s
+
+          s = nxt
+        end
+        absolute = s.start_with?('/')
+        trailing = s.end_with?('/')
+        segments = []
+        s.split('/').each do |seg|
+          next if seg.empty? || seg == '.'
+
+          if seg == '..'
+            segments.pop
+          else
+            segments << seg
+          end
+        end
+        out = segments.join('/')
+        out = "/#{out}" if absolute
+        out += '/' if trailing && !out.empty? && !out.end_with?('/')
+        out
+      end
+
+      # The raw path, the cleaned path, and both again with ';...' parts removed from every segment
+      # (removed before the dot segments are resolved). Each form also has a copy without its final slash.
+      def route_path_candidates(path)
+        raw = path.to_s.strip
+        # Only a leading method is cut. The path may come decoded, so a space or ? in it belongs to it.
+        raw = raw.split(' ', 2)[1].to_s.strip if !raw.start_with?('/') && raw.include?(' ')
+        without_params = raw.split('/', -1).map { |seg| seg.sub(/;.*\z/m, '') }.join('/')
+        # The last form also drops a ; that was percent encoded and shows only after decoding.
+        decoded_without = clean_route_path(clean_route_path(raw).split('/', -1).map { |seg| seg.sub(/;.*\z/m, '') }.join('/'))
+        forms = [raw, clean_route_path(raw), without_params, clean_route_path(without_params), decoded_without]
+        forms.flat_map { |f| [f, f.end_with?('/') && f != '/' ? f[0...-1] : nil] }.compact.reject(&:empty?).uniq
+      end
+
       def decode_base64_strict(b64)
         clean = b64.to_s.strip
         return nil if clean.empty? || (clean.length % 4) != 0
@@ -261,10 +349,23 @@ unless defined?(DoorgooseGuardMiddleware)
         clean_glob = glob.to_s.strip
         return false if clean_glob.empty?
 
-        path_only = path.to_s.strip
-        path_only = path_only.split(' ', 2)[1].to_s.strip if path_only.include?(' ')
-        path_only = path_only.split('?', 2)[0].to_s if path_only.include?('?')
-        match_safe_wildcard(clean_glob, path_only, anchored: true)
+        # The path is matched as given. The query and spaces were already cut before decoding.
+        match_safe_wildcard(clean_glob, path.to_s, anchored: true)
+      end
+
+      # True when a rule's service, method and route glob all match this request.
+      # route_candidates are the raw and cleaned route paths.
+      def rule_scope_matches?(rule, service, route_method, route_candidates)
+        return false if rule[:route_glob].empty?
+        return false if !rule[:service].empty? && rule[:service] != '*' && rule[:service] != service
+
+        rule_method = rule[:method]
+        if !rule_method.empty? && rule_method != '*' &&
+           (route_method.empty? || rule_method.casecmp?(route_method) == false)
+          return false
+        end
+
+        route_candidates.any? { |p| match_route_glob(rule[:route_glob], p) }
       end
 
       def bundle_url_from_endpoint(endpoint)
@@ -276,6 +377,24 @@ unless defined?(DoorgooseGuardMiddleware)
         return clean if clean.end_with?('/api/v1/guard/bundle')
 
         "#{clean}/api/v1/guard/bundle"
+      end
+
+      def normalize_public_key_b64(public_key_b64)
+        pub = decode_base64_strict(public_key_b64)
+        return public_key_b64.to_s.strip if pub.nil?
+
+        raw = if pub.bytesize == 44 && pub.byteslice(0, 12) == ED25519_SPKI_PREFIX
+                pub.byteslice(12, 32)
+              else
+                pub
+              end
+        [raw].pack('m0')
+      end
+
+      def state_file_name(scope_workspace, scope_public_key)
+        input = JSON.generate(['v1', scope_workspace.to_s.encode(Encoding::UTF_8), scope_public_key.to_s.encode(Encoding::UTF_8)])
+        hex = Digest::SHA256.hexdigest(input.b)[0, 32]
+        "guard-revision-#{hex}.json"
       end
 
       private
@@ -359,6 +478,9 @@ unless defined?(DoorgooseGuardMiddleware)
 
     attr_reader :mode
 
+    # Requests whose text was longer than the rule limit (rules saw only part of it).
+    attr_reader :not_fully_checked_requests
+
     def initialize(app, service:, api_key: ENV.fetch('DOORGOOSE_GUARD_KEY', ''),
                    public_key: ENV.fetch('DOORGOOSE_GUARD_PUBLIC_KEY', ''),
                    endpoint: DEFAULT_ENDPOINT, mode: :monitor,
@@ -368,13 +490,17 @@ unless defined?(DoorgooseGuardMiddleware)
                    bundle_jitter: DEFAULT_BUNDLE_JITTER_S,
                    max_inspect_bytes: DEFAULT_MAX_INSPECT_BYTES,
                    max_routes: MAX_ROUTES, sender: nil, bundle_fetcher: nil,
-                   workspace_id: '')
+                   workspace_id: '',
+                   state_dir: ENV.fetch('DOORGOOSE_GUARD_STATE_DIR', ''))
       @app                     = app
       @service                 = service.to_s
       @api_key                 = api_key.to_s.strip
       @configured_public_key   = public_key.to_s.strip
       @workspace_id            = workspace_id.to_s.strip
+      @state_dir               = state_dir.to_s.strip
       @warned_missing_key      = false
+      @state_warned_keys       = Set.new
+      @persisted_revisions     = {}
       @uri                     = URI(endpoint)
       @bundle_uri              = URI(self.class.bundle_url_from_endpoint(endpoint))
       @mode                    = normalize_mode(mode)
@@ -387,18 +513,20 @@ unless defined?(DoorgooseGuardMiddleware)
       @sender                  = sender
       @bundle_fetcher          = bundle_fetcher
       @mutex                   = Mutex.new
+      @bundle_mutex            = Mutex.new
       @cv                      = ConditionVariable.new
       @route_counts            = Hash.new(0)
       @security_events         = []
       @virtual_patches         = []
-      @has_bundle              = false
-      @bundle_revision         = 0
+      @bundle_revision         = nil
+      @bundle_published_at_ms  = nil
       @bundle_etag             = +''
       @worker_pid              = nil
       @worker                  = nil
       @stopped                 = false
       @backoff_until           = 0.0
       @consecutive_failures    = 0
+      @not_fully_checked_requests = 0
       self.class.register_for_shutdown(self)
 
       if should_poll_bundle?
@@ -450,7 +578,7 @@ unless defined?(DoorgooseGuardMiddleware)
       false
     end
 
-    def evaluate_virtual_patch(route, method: '', path: '', query: '', headers: '', body: '', only_body_rules: false)
+    def evaluate_virtual_patch(route, method: '', path: '', query: nil, headers: '', body: '', only_body_rules: false)
       rules = @mutex.synchronize { @virtual_patches.dup }
       return nil if rules.empty?
 
@@ -462,58 +590,40 @@ unless defined?(DoorgooseGuardMiddleware)
         parsed_method = ''
         parsed_path = raw_route
       end
-      parsed_query = ''
-      if parsed_path.include?('?')
-        parsed_path, parsed_query = parsed_path.split('?', 2)
-      end
+      # A path given by the caller may be decoded, so a ? in it belongs to the path. Only the raw route text has a query to cut.
+      raw_path_text, parsed_query = parsed_path.to_s.split('?', 2)
 
       route_method = method.to_s.strip
       route_method = parsed_method.to_s.strip if route_method.empty?
       route_path = path.to_s.strip
-      route_path = parsed_path.to_s.strip if route_path.empty?
-      if route_path.include?('?')
-        route_path, q_from_path = route_path.split('?', 2)
-        query = q_from_path if query.to_s.empty?
+      route_path = raw_path_text.to_s.strip if route_path.empty?
+      raw_query = query.to_s.empty? ? parsed_query.to_s : query.to_s
+      raw_headers = headers.is_a?(Hash) ? headers.map { |k, v| "#{k}: #{v}" }.join("\n") : headers.to_s
+      limit = rule_text_limit
+      route_candidates = self.class.route_path_candidates(route_path)
+      # Built on first use, so a target is only copied when a rule with a matching route and pattern names it.
+      surfaces = Hash.new do |memo, key|
+        memo[key] =
+          case key
+          when 'path' then route_candidates.flat_map { |p| self.class.rule_surfaces(p, limit, decode: true) }
+          when 'query' then self.class.rule_surfaces(raw_query, limit, decode: true)
+          when 'header' then self.class.rule_surfaces(raw_headers, limit, decode: false)
+          when 'body' then self.class.rule_surfaces(body, limit, decode: true)
+          else []
+          end
       end
-      effective_query = self.class.checked_text(query.to_s.empty? ? parsed_query.to_s : query.to_s)
-      headers_text = self.class.checked_text(
-        headers.is_a?(Hash) ? headers.map { |k, v| "#{k}: #{v}" }.join("\n") : headers.to_s
-      )
-      body_text = self.class.checked_text(body)
 
       rules.each do |rule|
-        next if rule[:route_glob].empty?
-        next if !rule[:service].empty? && rule[:service] != '*' && rule[:service] != @service
-
-        rule_method = rule[:method]
-        if !rule_method.empty? && rule_method != '*' &&
-           (route_method.empty? || rule_method.casecmp?(route_method) == false)
-          next
-        end
-
         rule_pattern = rule[:pattern]
         target = rule[:target]
         next if only_body_rules && (rule_pattern.empty? || target != 'body')
-        next unless self.class.match_route_glob(rule[:route_glob], route_path)
+        next unless self.class.rule_scope_matches?(rule, @service, route_method, route_candidates)
 
         unless rule_pattern.empty?
           next unless self.class.safe_wildcard_value?(rule_pattern, MAX_RULE_PATTERN_LENGTH)
 
-          surface =
-            case target
-            when 'path'
-              path_text = self.class.checked_text(route_path)
-              "#{path_text}\n#{self.class.lenient_percent_decode(path_text)}"
-            when 'query'
-              effective_query.empty? ? '' : "#{effective_query}\n#{self.class.lenient_percent_decode(effective_query)}"
-            when 'header'
-              headers_text
-            when 'body'
-              body_text.empty? ? '' : "#{body_text}\n#{self.class.lenient_percent_decode(body_text)}"
-            else
-              ''
-            end
-          next if surface.empty? || !self.class.match_safe_wildcard(rule_pattern, surface, anchored: false)
+          target_surfaces = surfaces[target]
+          next unless target_surfaces.any? { |sf| self.class.match_safe_wildcard(rule_pattern, sf, anchored: false) }
         end
 
         lat_us = [((Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - start_ns) / 1000), 1].max
@@ -541,22 +651,25 @@ unless defined?(DoorgooseGuardMiddleware)
       nil
     end
 
-    def inspect_request(method, route, payload, query: nil, headers: '', body: '', only_body_rules: false)
+    def inspect_request(method, route, payload, query: nil, headers: '', body: '', only_body_rules: false, builtins: true)
       start_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
       clean_method = method.to_s.strip.upcase
       clean_route = route.to_s
       full_route = clean_method.empty? ? clean_route : "#{clean_method} #{clean_route}"
 
+      path_part, route_query = query.nil? ? clean_route.split('?', 2) : [clean_route]
       vp = evaluate_virtual_patch(
         full_route,
         method: clean_method,
-        path: clean_route.split('?', 2)[0].to_s,
-        query: query.nil? ? clean_route.split('?', 2)[1].to_s : query.to_s,
+        path: path_part.to_s,
+        query: query.nil? ? route_query.to_s : query.to_s,
         headers: headers,
         body: body,
         only_body_rules: only_body_rules
       )
       return vp unless vp.nil?
+
+      return { allowed: true, action: 'allow', category: '', eval_latency_us: 1 } unless builtins
 
       raw = self.class.checked_text(payload)
       decoded = self.class.lenient_percent_decode(raw)
@@ -638,16 +751,29 @@ unless defined?(DoorgooseGuardMiddleware)
           qs = env['QUERY_STRING'].to_s
           target = qs.empty? ? raw_path : "#{raw_path}?#{qs}"
           headers_text, content_type, content_len = extract_rack_headers(env)
+          limit = rule_text_limit
+          too_long = raw_path.bytesize > limit || qs.bytesize > limit || headers_text.bytesize > limit
+          body_method = %w[POST PUT PATCH].include?(method) && inspectable_body_content_type?(content_type)
+          body_rules = body_method && body_rule_matches?(method, raw_path)
           dec = nil
           if !target.empty? || !headers_text.empty?
             dec = inspect_request(method, raw_path, target, query: qs, headers: headers_text)
           end
 
-          if (dec.nil? || dec[:allowed]) && %w[POST PUT PATCH].include?(method) &&
-             inspectable_body_content_type?(content_type) && content_len <= MAX_BODY_CONTENT_LENGTH
-            rack_in = env['rack.input']
-            if rack_in.respond_to?(:read)
-              peeked = rack_in.read(@max_inspect_bytes).to_s
+          if (dec.nil? || dec[:allowed]) && body_method && env['rack.input'].respond_to?(:read)
+            small = content_len <= MAX_BODY_CONTENT_LENGTH
+            read_len =
+              if small
+                body_rules ? VPATCH_BODY_MAX_BYTES : @max_inspect_bytes
+              elsif body_rules
+                VPATCH_BODY_MAX_BYTES
+              end
+            # Of a body over 8 MiB the rules read the first part only. It is never blocked for size.
+            too_long ||= body_rules && content_len > VPATCH_BODY_MAX_BYTES
+            if read_len
+              rack_in = env['rack.input']
+              peeked = read_in_pieces(rack_in, read_len)
+              too_long ||= peeked.bytesize > limit
               unless peeked.empty?
                 env['rack.input'] = ReplayInput.new(peeked, rack_in)
                 dec = inspect_request(
@@ -657,11 +783,14 @@ unless defined?(DoorgooseGuardMiddleware)
                   query: qs,
                   headers: headers_text,
                   body: peeked,
-                  only_body_rules: true
+                  only_body_rules: true,
+                  builtins: small
                 )
               end
             end
           end
+
+          record_not_fully_checked if too_long
 
           if dec && !dec[:allowed]
             record_route(route_template(env))
@@ -723,14 +852,69 @@ unless defined?(DoorgooseGuardMiddleware)
       raw_text = payload.is_a?(String) ? payload.dup.force_encoding(Encoding::UTF_8) : payload.to_s
       doc = JSON.parse(raw_text)
       return false unless doc.is_a?(Hash)
-      return false if !@workspace_id.empty? && doc['workspaceId'].to_s != @workspace_id
+      return false if !@workspace_id.empty? && doc['workspaceId'].to_s.strip != @workspace_id
 
       ai_cfg = doc['aiMcpGuardrails']
       return false if ai_cfg.is_a?(Hash) && ai_cfg['reversibleTokenization'] == true
 
-      revision = doc['revision'].to_i
-      return false if revision < 0
+      incoming_rev, rev_valid = parse_bundle_revision(doc)
+      return false unless rev_valid
 
+      incoming_pub_ms = parse_published_at_ms(doc['publishedAt'])
+      rules = extract_virtual_patches(doc)
+
+      @bundle_mutex.synchronize do
+        state_key = ''
+        persisted = nil
+        unless @state_dir.empty?
+          state_key = resolve_state_key(doc, public_key_b64)
+          persisted = load_persisted_revision(state_key)
+        end
+        return false if older_bundle?(incoming_rev, incoming_pub_ms, persisted)
+
+        @mutex.synchronize do
+          @virtual_patches = rules
+          @bundle_etag = new_etag.to_s unless new_etag.to_s.empty?
+        end
+        @bundle_revision = incoming_rev unless incoming_rev.nil?
+        @bundle_published_at_ms = incoming_pub_ms unless incoming_pub_ms.nil?
+
+        if !@state_dir.empty? && !state_key.empty?
+          save_persisted_revision(state_key, incoming_rev, incoming_pub_ms, persisted)
+        end
+      end
+      true
+    rescue StandardError
+      false
+    end
+
+    def parse_bundle_revision(doc)
+      return [nil, true] unless doc.key?('revision') && !doc['revision'].nil?
+
+      raw = doc['revision']
+      if raw.is_a?(Integer)
+        return [nil, false] if raw < 0
+
+        return [raw, true]
+      end
+      if raw.is_a?(Float) && raw.finite?
+        return [nil, false] if raw < 0
+
+        return [raw == raw.to_i ? raw.to_i : raw, true]
+      end
+      [nil, true]
+    end
+
+    def parse_published_at_ms(raw)
+      return nil unless raw.is_a?(String) && !raw.strip.empty?
+
+      ms = (Time.parse(raw).to_r * 1000).to_i
+      ms >= 0 ? ms : nil
+    rescue StandardError
+      nil
+    end
+
+    def extract_virtual_patches(doc)
       rules = []
       Array(doc['virtualPatches']).each do |item|
         next unless item.is_a?(Hash)
@@ -754,18 +938,165 @@ unless defined?(DoorgooseGuardMiddleware)
           response_status: status
         }
       end
+      rules
+    end
 
-      @mutex.synchronize do
-        return false if @has_bundle && revision < @bundle_revision
+    def bundle_older_than?(incoming_rev, incoming_pub_ms, base_rev, base_pub_ms)
+      unless base_rev.nil?
+        return true if incoming_rev.nil? || incoming_rev < base_rev
+        return false if incoming_rev > base_rev
 
-        @virtual_patches = rules
-        @has_bundle = true
-        @bundle_revision = revision
-        @bundle_etag = new_etag.to_s unless new_etag.to_s.empty?
+        return !base_pub_ms.nil? && !incoming_pub_ms.nil? && incoming_pub_ms < base_pub_ms
       end
-      true
-    rescue StandardError
+      !base_pub_ms.nil? && !incoming_pub_ms.nil? && incoming_pub_ms < base_pub_ms
+    end
+
+    def older_bundle?(incoming_rev, incoming_pub_ms, persisted)
+      return true if bundle_older_than?(incoming_rev, incoming_pub_ms, @bundle_revision, @bundle_published_at_ms)
+      return true if persisted && bundle_older_than?(incoming_rev, incoming_pub_ms, persisted[:revision], persisted[:published_at_ms])
+
       false
+    end
+
+    def warn_state_once(warn_key, message)
+      first = @mutex.synchronize { @state_warned_keys.add?(warn_key) }
+      return unless first
+
+      warn(message)
+    rescue StandardError
+      nil
+    end
+
+    def resolve_state_key(doc, public_key_b64)
+      bundle_ws = doc['workspaceId'].is_a?(String) ? doc['workspaceId'].strip : ''
+      scope_workspace = if !@workspace_id.empty?
+                          @workspace_id
+                        elsif !bundle_ws.empty?
+                          bundle_ws
+                        else
+                          @api_key
+                        end
+      scope_key = self.class.normalize_public_key_b64(public_key_b64)
+      self.class.state_file_name(scope_workspace, scope_key)
+    end
+
+    def parse_persisted_revision_text(raw)
+      parsed = JSON.parse(raw.to_s.b.force_encoding(Encoding::UTF_8))
+      return nil unless parsed.is_a?(Hash)
+
+      revision = nil
+      if parsed.key?('revision') && !parsed['revision'].nil?
+        rev = parsed['revision']
+        return nil unless rev.is_a?(Integer) && rev >= 0
+
+        revision = rev
+      end
+
+      published_at_ms = nil
+      if parsed.key?('publishedAtMs') && !parsed['publishedAtMs'].nil?
+        pub = parsed['publishedAtMs']
+        return nil unless (pub.is_a?(Integer) || (pub.is_a?(Float) && pub.finite?)) && pub >= 0
+
+        published_at_ms = pub
+      end
+
+      return nil if revision.nil? && published_at_ms.nil?
+
+      { revision: revision, published_at_ms: published_at_ms }
+    rescue StandardError
+      nil
+    end
+
+    def load_persisted_revision(state_key)
+      return @persisted_revisions[state_key] if @persisted_revisions.key?(state_key)
+
+      file_path = File.join(@state_dir, state_key)
+      flags = File::RDONLY
+      flags |= File::NOFOLLOW if defined?(File::NOFOLLOW)
+      parsed = nil
+      File.open(file_path, flags) do |f|
+        st = f.stat
+        if st.file? && st.size <= MAX_STATE_FILE_BYTES
+          raw = f.read(MAX_STATE_FILE_BYTES + 1).to_s
+          parsed = parse_persisted_revision_text(raw) if raw.bytesize <= MAX_STATE_FILE_BYTES
+        end
+      end
+      if parsed.nil?
+        warn_state_once("read:#{state_key}", "doorgoose-guard: ignoring broken revision file in #{@state_dir}")
+      end
+      @persisted_revisions[state_key] = parsed
+      parsed
+    rescue Errno::ENOENT
+      @persisted_revisions[state_key] = nil
+      nil
+    rescue StandardError
+      warn_state_once("read:#{state_key}", "doorgoose-guard: could not read revision file in #{@state_dir}; ignoring saved state")
+      @persisted_revisions[state_key] = nil
+      nil
+    end
+
+    def save_persisted_revision(state_key, incoming_rev, incoming_pub_ms, prior)
+      return if incoming_rev.nil? && incoming_pub_ms.nil?
+
+      if prior &&
+         prior[:revision] == incoming_rev &&
+         (incoming_pub_ms.nil? || (!prior[:published_at_ms].nil? && prior[:published_at_ms] >= incoming_pub_ms))
+        return
+      end
+
+      file_path = File.join(@state_dir, state_key)
+      tmp_path = File.join(@state_dir, ".#{state_key}.tmp-#{Process.pid}-#{SecureRandom.hex(8)}")
+      payload = { 'version' => 1, 'revision' => incoming_rev }
+      payload['publishedAtMs'] = incoming_pub_ms unless incoming_pub_ms.nil?
+      body = "#{JSON.generate(payload)}\n"
+
+      FileUtils.mkdir_p(@state_dir, mode: 0o700)
+      flags = File::WRONLY | File::CREAT | File::EXCL
+      flags |= File::NOFOLLOW if defined?(File::NOFOLLOW)
+      File.open(tmp_path, flags, 0o600) do |f|
+        f.write(body)
+        f.chmod(0o600)
+      end
+      File.rename(tmp_path, file_path)
+      @persisted_revisions[state_key] = { revision: incoming_rev, published_at_ms: incoming_pub_ms }
+    rescue StandardError
+      begin
+        File.unlink(tmp_path) if tmp_path
+      rescue StandardError
+        nil
+      end
+      warn_state_once("write:#{state_key}", "doorgoose-guard: could not write revision file in #{@state_dir}; continuing without saving")
+      nil
+    end
+
+    def rule_text_limit
+      [VPATCH_MIN_TEXT_BYTES, @max_inspect_bytes].max
+    end
+
+    # True when a body rule with a pattern applies to this method and route. Only then is a body read for the rules.
+    def body_rule_matches?(method, route_path)
+      route_candidates = self.class.route_path_candidates(route_path)
+      rules = @mutex.synchronize { @virtual_patches.dup }
+      rules.any? do |rule|
+        rule[:target] == 'body' && !rule[:pattern].to_s.empty? &&
+          self.class.rule_scope_matches?(rule, @service, method.to_s.strip, route_candidates)
+      end
+    end
+
+    # Reads up to max bytes in 64 KB pieces, so memory grows with what arrives and not with the declared length.
+    def read_in_pieces(input, max)
+      out = String.new(encoding: Encoding::BINARY)
+      while out.bytesize < max
+        piece = input.read([65_536, max - out.bytesize].min)
+        break if piece.nil? || piece.empty?
+
+        out << piece
+      end
+      out
+    end
+
+    def record_not_fully_checked
+      @mutex.synchronize { @not_fully_checked_requests += 1 }
     end
 
     def extract_rack_headers(env)

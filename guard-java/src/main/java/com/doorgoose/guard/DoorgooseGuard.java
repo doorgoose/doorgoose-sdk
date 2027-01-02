@@ -8,20 +8,40 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.OpenOption;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyFactory;
+import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -53,14 +73,20 @@ public final class DoorgooseGuard implements AutoCloseable {
     private static final int MAX_RULE_PATH_LENGTH = 200;
     private static final int MAX_RULE_WILDCARDS = 4;
     public static final int DEFAULT_MAX_INSPECT_BYTES = 16384;
+    public static final int RULE_CHECK_MIN_BYTES = 1048576;
+    public static final int RULE_BODY_READ_MAX_BYTES = 8 * 1024 * 1024;
     public static final int MAX_BODY_CONTENT_LENGTH = 65536;
     private static final int MAX_BUNDLE_BYTES = 4 * 1024 * 1024;
+    private static final int MAX_STATE_FILE_BYTES = 64 * 1024;
     private static final long DEFAULT_BUNDLE_REFRESH_MS = 60_000L;
     private static final long DEFAULT_BUNDLE_TIMEOUT_MS = 5_000L;
     private static final long DEFAULT_BUNDLE_JITTER_MS = 5_000L;
+    private static final Object[] STATE_FILE_LOCKS = initStateFileLocks();
     private static final byte[] ED25519_SPKI_PREFIX = new byte[] {
         0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
     };
+
+    private record PersistedRevisionState(Long revision, Long publishedAtMs) {}
 
     private static final Pattern SQLI_PATTERN = Pattern.compile(
         "(?i)(\\bunion\\s+(?:all\\s+)?select\\b|;\\s*drop\\s+table\\b|\\bor\\s+1\\s*=\\s*1\\b|'\\s*or\\s*'1'\\s*=\\s*'1|\\bsleep\\s*\\(\\s*\\d+\\s*\\)|--\\s*$)"
@@ -141,6 +167,7 @@ public final class DoorgooseGuard implements AutoCloseable {
         private String key = envOrEmpty("DOORGOOSE_GUARD_KEY");
         private String publicKey = envOrEmpty("DOORGOOSE_GUARD_PUBLIC_KEY");
         private String workspaceId = "";
+        private String stateDir = envOrEmpty("DOORGOOSE_GUARD_STATE_DIR");
         private String endpoint = DEFAULT_ENDPOINT;
         private String mode = "block";
         private long flushIntervalMs = 15_000L;
@@ -171,6 +198,11 @@ public final class DoorgooseGuard implements AutoCloseable {
 
         public Config workspaceId(String workspaceId) {
             this.workspaceId = workspaceId == null ? "" : workspaceId.trim();
+            return this;
+        }
+
+        public Config stateDir(String stateDir) {
+            this.stateDir = stateDir == null ? "" : stateDir.trim();
             return this;
         }
 
@@ -245,7 +277,9 @@ public final class DoorgooseGuard implements AutoCloseable {
     private final String key;
     private final String configuredPublicKey;
     private final String workspaceId;
+    private final String stateDir;
     private final AtomicBoolean warnedNoPublicKey = new AtomicBoolean(false);
+    private final Set<String> stateWarnedKeys = new HashSet<>();
     private final String endpoint;
     private final String mode;
     private final long bundleRefreshIntervalMs;
@@ -261,11 +295,12 @@ public final class DoorgooseGuard implements AutoCloseable {
     private final AtomicInteger queueSize = new AtomicInteger(0);
     private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
     private final AtomicLong circuitOpenUntilMs = new AtomicLong(0L);
+    private final AtomicLong ruleNotFullyCheckedCount = new AtomicLong(0L);
     private final ScheduledExecutorService scheduler;
     private final Object bundleLock = new Object();
     private volatile List<VirtualPatchRule> virtualPatches = Collections.emptyList();
-    private boolean hasBundle = false;
-    private int bundleRevision = 0;
+    private Long currentBundleRevision = null;
+    private Long currentBundlePublishedAtMs = null;
     private String bundleETag = "";
     private volatile boolean closed = false;
 
@@ -279,6 +314,7 @@ public final class DoorgooseGuard implements AutoCloseable {
         this.key = c.key;
         this.configuredPublicKey = c.publicKey == null ? "" : c.publicKey.trim();
         this.workspaceId = c.workspaceId == null ? "" : c.workspaceId.trim();
+        this.stateDir = c.stateDir == null ? "" : c.stateDir.trim();
         this.endpoint = c.endpoint;
         this.mode = c.mode;
         this.bundleRefreshIntervalMs = c.bundleRefreshIntervalMs;
@@ -546,7 +582,8 @@ public final class DoorgooseGuard implements AutoCloseable {
         String body = ctx.body() == null ? "" : ctx.body();
         if (!body.isEmpty()) {
             String clipped = body.length() > maxInspectBytes ? body.substring(0, maxInspectBytes) : body;
-            RequestContext bodyCtx = new RequestContext(m, p, q, ctx.headers(), clipped);
+            String ruleBody = body.length() > RULE_BODY_READ_MAX_BYTES ? body.substring(0, RULE_BODY_READ_MAX_BYTES) : body;
+            RequestContext bodyCtx = new RequestContext(m, p, q, ctx.headers(), ruleBody);
             return inspectRequestInternal(m, p, clipped + " " + lenientPercentDecode(clipped), bodyCtx, true);
         }
         return new Decision(false, "ok", "", "");
@@ -588,6 +625,25 @@ public final class DoorgooseGuard implements AutoCloseable {
             // Strict fail-open invariant
             return new Decision(false, "ok", "fail-open", payload == null ? "" : payload);
         }
+    }
+
+    public int getRuleCheckLimitBytes() {
+        return Math.max(RULE_CHECK_MIN_BYTES, maxInspectBytes);
+    }
+
+    public long getRuleNotFullyCheckedCount() {
+        return ruleNotFullyCheckedCount.get();
+    }
+
+    public boolean hasVirtualPatchBodyRule() {
+        for (VirtualPatchRule rule : this.virtualPatches) {
+            String pattern = rule.pattern() == null ? "" : rule.pattern().trim();
+            String target = rule.target() == null ? "path" : rule.target().trim();
+            if (!pattern.isEmpty() && "body".equalsIgnoreCase(target)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public int resolveVirtualPatchStatus(String route) {
@@ -728,11 +784,16 @@ public final class DoorgooseGuard implements AutoCloseable {
             if (aiObj instanceof Map<?, ?> aiMap && Boolean.TRUE.equals(aiMap.get("reversibleTokenization"))) {
                 return false;
             }
-            int revision = asInt(doc.get("revision"), 0);
-            if (revision < 0) {
-                return false;
+            Long incomingRevision = null;
+            if (doc.containsKey("revision") && doc.get("revision") != null) {
+                incomingRevision = parseNonNegativeRevision(doc.get("revision"));
+                if (incomingRevision == null) {
+                    return false;
+                }
             }
-            if (!workspaceId.isEmpty() && !workspaceId.equals(asString(doc.get("workspaceId")).trim())) {
+            Long incomingPubMs = parsePublishedAtMs(doc.get("publishedAt"));
+            String bundleWorkspaceId = asString(doc.get("workspaceId")).trim();
+            if (!workspaceId.isEmpty() && !workspaceId.equals(bundleWorkspaceId)) {
                 return false;
             }
             List<VirtualPatchRule> rules = new ArrayList<>();
@@ -760,19 +821,394 @@ public final class DoorgooseGuard implements AutoCloseable {
             }
 
             synchronized (bundleLock) {
-                if (hasBundle && revision < bundleRevision) {
-                    return false;
+                if (!stateDir.isEmpty()) {
+                    String scopeWorkspace = !workspaceId.isEmpty()
+                        ? workspaceId
+                        : (!bundleWorkspaceId.isEmpty() ? bundleWorkspaceId : key);
+                    String stateKey = stateFileName(scopeWorkspace, normalizePublicKeyB64(publicKeyB64));
+                    Path dirPath = null;
+                    Path filePath = null;
+                    try {
+                        dirPath = Path.of(stateDir);
+                        filePath = dirPath.resolve(stateKey);
+                    } catch (Throwable ex) {
+                        warnStateOnce(
+                            "write:" + stateKey,
+                            "[doorgoose-guard] could not write revision file in " + stateDir + "; continuing without saving"
+                        );
+                    }
+                    if (filePath != null) {
+                        synchronized (stateFileLock(filePath)) {
+                            return acceptBundleLocked(
+                                rules, incomingRevision, incomingPubMs, newETag, dirPath, filePath, stateKey
+                            );
+                        }
+                    }
+                    return acceptBundleLocked(rules, incomingRevision, incomingPubMs, newETag, null, null, "");
                 }
-                this.virtualPatches = Collections.unmodifiableList(rules);
-                this.hasBundle = true;
-                this.bundleRevision = revision;
-                if (newETag != null && !newETag.isEmpty()) {
-                    this.bundleETag = newETag;
-                }
+                return acceptBundleLocked(rules, incomingRevision, incomingPubMs, newETag, null, null, "");
             }
-            return true;
         } catch (Exception ex) {
             return false;
+        }
+    }
+
+    private boolean acceptBundleLocked(
+        List<VirtualPatchRule> rules,
+        Long incomingRevision,
+        Long incomingPubMs,
+        String newETag,
+        Path dirPath,
+        Path filePath,
+        String stateKey
+    ) {
+        PersistedRevisionState persisted = filePath != null ? loadPersistedRevision(filePath, stateKey) : null;
+        if (isBundleOlderThan(incomingRevision, incomingPubMs, currentBundleRevision, currentBundlePublishedAtMs)) {
+            return false;
+        }
+        if (persisted != null && isBundleOlderThan(incomingRevision, incomingPubMs, persisted.revision(), persisted.publishedAtMs())) {
+            return false;
+        }
+        this.virtualPatches = Collections.unmodifiableList(rules);
+        if (incomingRevision != null) {
+            this.currentBundleRevision = incomingRevision;
+        }
+        if (incomingPubMs != null) {
+            this.currentBundlePublishedAtMs = incomingPubMs;
+        }
+        if (newETag != null && !newETag.isEmpty()) {
+            this.bundleETag = newETag;
+        }
+        if (dirPath != null && filePath != null) {
+            savePersistedRevision(dirPath, filePath, stateKey, incomingRevision, incomingPubMs, persisted);
+        }
+        return true;
+    }
+
+    private static Object[] initStateFileLocks() {
+        Object[] locks = new Object[64];
+        for (int i = 0; i < locks.length; i++) {
+            locks[i] = new Object();
+        }
+        return locks;
+    }
+
+    private static Object stateFileLock(Path filePath) {
+        Path normalized = filePath.toAbsolutePath().normalize();
+        return STATE_FILE_LOCKS[Math.floorMod(normalized.hashCode(), STATE_FILE_LOCKS.length)];
+    }
+
+    static String normalizePublicKeyB64(String publicKeyB64) {
+        String trimmed = publicKeyB64 == null ? "" : publicKeyB64.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        try {
+            byte[] pub = Base64.getDecoder().decode(trimmed);
+            byte[] raw = pub;
+            if (pub.length == 44 && Arrays.equals(pub, 0, ED25519_SPKI_PREFIX.length, ED25519_SPKI_PREFIX, 0, ED25519_SPKI_PREFIX.length)) {
+                raw = Arrays.copyOfRange(pub, ED25519_SPKI_PREFIX.length, pub.length);
+            }
+            return Base64.getEncoder().encodeToString(raw);
+        } catch (IllegalArgumentException ignored) {
+            return trimmed;
+        }
+    }
+
+    static String stateFileName(String scopeWorkspace, String scopePublicKey) {
+        String json = "[\"v1\",\"" + jsonEscape(scopeWorkspace) + "\",\"" + jsonEscape(scopePublicKey) + "\"]";
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(json.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(32);
+            for (int i = 0; i < 16; i++) {
+                int b = hash[i] & 0xff;
+                if (b < 0x10) hex.append('0');
+                hex.append(Integer.toHexString(b));
+            }
+            return "guard-revision-" + hex + ".json";
+        } catch (Exception ex) {
+            throw new IllegalStateException("SHA-256 unavailable", ex);
+        }
+    }
+
+    private static Long parseNonNegativeRevision(Object v) {
+        if (v instanceof Long l) {
+            return l >= 0L ? l : null;
+        }
+        if (v instanceof Integer i) {
+            return i >= 0 ? i.longValue() : null;
+        }
+        if (v instanceof Double d) {
+            if (!Double.isFinite(d) || d < 0.0 || d != Math.rint(d) || d > Long.MAX_VALUE) {
+                return null;
+            }
+            return (long) d.doubleValue();
+        }
+        return null;
+    }
+
+    private static Long parseNonNegativeMillis(Object v) {
+        if (v instanceof Long l) {
+            return l >= 0L ? l : null;
+        }
+        if (v instanceof Integer i) {
+            return i >= 0 ? i.longValue() : null;
+        }
+        if (v instanceof Double d) {
+            if (!Double.isFinite(d) || d < 0.0 || d > Long.MAX_VALUE) {
+                return null;
+            }
+            return (long) d.doubleValue();
+        }
+        return null;
+    }
+
+    private static Long parsePublishedAtMs(Object raw) {
+        if (!(raw instanceof String s)) {
+            return null;
+        }
+        String trimmed = s.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        try {
+            long ms = Instant.parse(trimmed).toEpochMilli();
+            return ms >= 0L ? ms : null;
+        } catch (Exception ignored) {
+            try {
+                long ms = OffsetDateTime.parse(trimmed).toInstant().toEpochMilli();
+                return ms >= 0L ? ms : null;
+            } catch (Exception ignored2) {
+                return null;
+            }
+        }
+    }
+
+    private static boolean isBundleOlderThan(
+        Long incomingRev,
+        Long incomingPubMs,
+        Long baseRev,
+        Long basePubMs
+    ) {
+        if (baseRev != null) {
+            if (incomingRev == null || incomingRev < baseRev) {
+                return true;
+            }
+            if (incomingRev > baseRev) {
+                return false;
+            }
+            return basePubMs != null && incomingPubMs != null && incomingPubMs < basePubMs;
+        }
+        return basePubMs != null && incomingPubMs != null && incomingPubMs < basePubMs;
+    }
+
+    private static PersistedRevisionState parsePersistedRevisionText(String raw) {
+        Object parsed = JsonReader.parse(raw);
+        if (!(parsed instanceof Map<?, ?> obj)) {
+            return null;
+        }
+        Long revision = null;
+        if (obj.containsKey("revision") && obj.get("revision") != null) {
+            revision = parseNonNegativeRevision(obj.get("revision"));
+            if (revision == null) {
+                return null;
+            }
+        }
+        Long publishedAtMs = null;
+        if (obj.containsKey("publishedAtMs") && obj.get("publishedAtMs") != null) {
+            publishedAtMs = parseNonNegativeMillis(obj.get("publishedAtMs"));
+            if (publishedAtMs == null) {
+                return null;
+            }
+        }
+        if (revision == null && publishedAtMs == null) {
+            return null;
+        }
+        return new PersistedRevisionState(revision, publishedAtMs);
+    }
+
+    private void warnStateOnce(String warnKey, String message) {
+        if (!stateWarnedKeys.add(warnKey)) {
+            return;
+        }
+        try {
+            System.err.println(message);
+        } catch (Throwable ignored) {
+            // fail-open
+        }
+    }
+
+    private static byte[] readUpTo(SeekableByteChannel ch, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteBuffer buf = ByteBuffer.allocate(Math.min(4096, maxBytes));
+        int total = 0;
+        while (total < maxBytes) {
+            buf.clear();
+            int remaining = maxBytes - total;
+            if (buf.capacity() > remaining) {
+                buf.limit(remaining);
+            }
+            int n = ch.read(buf);
+            if (n < 0) {
+                break;
+            }
+            if (n > 0) {
+                out.write(buf.array(), 0, n);
+                total += n;
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private PersistedRevisionState loadPersistedRevision(Path filePath, String stateKey) {
+        try {
+            BasicFileAttributes attrs;
+            try {
+                attrs = Files.readAttributes(filePath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            } catch (NoSuchFileException ignored) {
+                return null;
+            }
+            if (attrs.isSymbolicLink() || !attrs.isRegularFile() || attrs.size() > MAX_STATE_FILE_BYTES) {
+                warnStateOnce("read:" + stateKey, "[doorgoose-guard] ignoring broken revision file in " + stateDir);
+                return null;
+            }
+            byte[] rawBytes;
+            try (SeekableByteChannel ch = openReadableNoFollow(filePath)) {
+                rawBytes = readUpTo(ch, MAX_STATE_FILE_BYTES + 1);
+            } catch (NoSuchFileException ignored) {
+                return null;
+            }
+            if (rawBytes.length > MAX_STATE_FILE_BYTES) {
+                warnStateOnce("read:" + stateKey, "[doorgoose-guard] ignoring broken revision file in " + stateDir);
+                return null;
+            }
+            PersistedRevisionState parsed = parsePersistedRevisionText(new String(rawBytes, StandardCharsets.UTF_8));
+            if (parsed == null) {
+                warnStateOnce("read:" + stateKey, "[doorgoose-guard] ignoring broken revision file in " + stateDir);
+                return null;
+            }
+            return parsed;
+        } catch (Throwable ex) {
+            if (Files.isSymbolicLink(filePath)) {
+                warnStateOnce("read:" + stateKey, "[doorgoose-guard] ignoring broken revision file in " + stateDir);
+            } else {
+                warnStateOnce(
+                    "read:" + stateKey,
+                    "[doorgoose-guard] could not read revision file in " + stateDir + "; ignoring saved state"
+                );
+            }
+            return null;
+        }
+    }
+
+    private static SeekableByteChannel openReadableNoFollow(Path filePath) throws IOException {
+        try {
+            return Files.newByteChannel(filePath, Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS));
+        } catch (UnsupportedOperationException ignored) {
+            if (Files.isSymbolicLink(filePath)) {
+                throw new IOException("refusing to follow symlink");
+            }
+            return Files.newByteChannel(filePath, Set.of(StandardOpenOption.READ));
+        }
+    }
+
+    private void savePersistedRevision(
+        Path dirPath,
+        Path filePath,
+        String stateKey,
+        Long incomingRevision,
+        Long incomingPubMs,
+        PersistedRevisionState prior
+    ) {
+        if (incomingRevision == null && incomingPubMs == null) {
+            return;
+        }
+        if (prior != null
+            && Objects.equals(prior.revision(), incomingRevision)
+            && (incomingPubMs == null || (prior.publishedAtMs() != null && prior.publishedAtMs() >= incomingPubMs))) {
+            return;
+        }
+        StringBuilder body = new StringBuilder(96);
+        body.append("{\"version\":1,\"revision\":");
+        body.append(incomingRevision == null ? "null" : Long.toString(incomingRevision));
+        if (incomingPubMs != null) {
+            body.append(",\"publishedAtMs\":").append(incomingPubMs);
+        }
+        body.append("}\n");
+        byte[] bodyBytes = body.toString().getBytes(StandardCharsets.UTF_8);
+
+        Path tmpPath = null;
+        try {
+            createDirectoriesRestricted(dirPath);
+            String tmpName = "." + stateKey + ".tmp-" + System.currentTimeMillis() + "-"
+                + Long.toHexString(ThreadLocalRandom.current().nextLong());
+            tmpPath = dirPath.resolve(tmpName);
+            try (SeekableByteChannel ch = openNewPrivateFile(tmpPath)) {
+                ByteBuffer buf = ByteBuffer.wrap(bodyBytes);
+                while (buf.hasRemaining()) {
+                    ch.write(buf);
+                }
+            }
+            setPrivateFilePermissions(tmpPath);
+            try {
+                Files.move(tmpPath, filePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException ignored) {
+                Files.move(tmpPath, filePath, StandardCopyOption.REPLACE_EXISTING);
+            }
+            tmpPath = null;
+        } catch (Throwable ex) {
+            if (tmpPath != null) {
+                try {
+                    Files.deleteIfExists(tmpPath);
+                } catch (Throwable ignored) {
+                    // fail-open
+                }
+            }
+            warnStateOnce(
+                "write:" + stateKey,
+                "[doorgoose-guard] could not write revision file in " + stateDir + "; continuing without saving"
+            );
+        }
+    }
+
+    private static void createDirectoriesRestricted(Path dirPath) throws IOException {
+        if (Files.isDirectory(dirPath)) {
+            return;
+        }
+        try {
+            FileAttribute<Set<PosixFilePermission>> attrs =
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"));
+            Files.createDirectories(dirPath, attrs);
+        } catch (UnsupportedOperationException ignored) {
+            Files.createDirectories(dirPath);
+        }
+    }
+
+    private static SeekableByteChannel openNewPrivateFile(Path tmpPath) throws IOException {
+        Set<OpenOption> noFollowOpts = Set.of(
+            StandardOpenOption.WRITE,
+            StandardOpenOption.CREATE_NEW,
+            LinkOption.NOFOLLOW_LINKS
+        );
+        try {
+            FileAttribute<Set<PosixFilePermission>> attrs =
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"));
+            return Files.newByteChannel(tmpPath, noFollowOpts, attrs);
+        } catch (UnsupportedOperationException ignored) {
+            try {
+                return Files.newByteChannel(tmpPath, noFollowOpts);
+            } catch (UnsupportedOperationException ignored2) {
+                return Files.newByteChannel(tmpPath, Set.of(StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW));
+            }
+        }
+    }
+
+    private static void setPrivateFilePermissions(Path path) throws IOException {
+        try {
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
+        } catch (UnsupportedOperationException ignored) {
+            // Non-POSIX filesystem
         }
     }
 
@@ -807,11 +1243,23 @@ public final class DoorgooseGuard implements AutoCloseable {
 
     private static String normalizePathOnly(String route) {
         String pathOnly = route == null ? "" : route.trim();
-        int sp = pathOnly.indexOf(' ');
-        if (sp >= 0) pathOnly = pathOnly.substring(sp + 1).trim();
+        if (!pathOnly.startsWith("/")) {
+            int sp = pathOnly.indexOf(' ');
+            if (sp >= 0) pathOnly = pathOnly.substring(sp + 1).trim();
+        }
         int q = pathOnly.indexOf('?');
         if (q >= 0) pathOnly = pathOnly.substring(0, q);
         return pathOnly;
+    }
+
+    /** A path the caller already split off: only a leading method is removed. Query, spaces and ? stay. */
+    private static String routePathFromCtx(String path) {
+        String s = path == null ? "" : path.trim();
+        if (!s.startsWith("/")) {
+            int sp = s.indexOf(' ');
+            if (sp >= 0) s = s.substring(sp + 1).trim();
+        }
+        return s;
     }
 
     private Decision evaluateVirtualPatches(
@@ -826,7 +1274,7 @@ public final class DoorgooseGuard implements AutoCloseable {
 
         String routeMethod = ctx != null && ctx.method() != null ? ctx.method().trim() : "";
         String routePath = ctx != null && ctx.path() != null && !ctx.path().isEmpty()
-            ? normalizePathOnly(ctx.path())
+            ? routePathFromCtx(ctx.path())
             : normalizePathOnly(route);
         if (routeMethod.isEmpty() && route != null) {
             int sp = route.indexOf(' ');
@@ -836,16 +1284,27 @@ public final class DoorgooseGuard implements AutoCloseable {
         String routeHeaders = ctx != null && ctx.headers() != null ? ctx.headers() : "";
         String routeBody = ctx != null && ctx.body() != null ? ctx.body() : "";
 
+        String cleanPath = cleanRulePath(routePath);
+        List<String> routeForms = routeCandidates(routePath);
+        int ruleLimit = getRuleCheckLimitBytes();
+        List<String> bodySurfaces = new ArrayList<>();
+        if (!routeBody.isEmpty()) {
+            if (routeBody.length() > ruleLimit) {
+                int half = ruleLimit / 2;
+                String head = routeBody.substring(0, half);
+                String tail = routeBody.substring(routeBody.length() - half);
+                addRuleSurfaces(bodySurfaces, head);
+                addRuleSurfaces(bodySurfaces, tail);
+                if (hasVirtualPatchBodyRule()) {
+                    ruleNotFullyCheckedCount.incrementAndGet();
+                }
+            } else {
+                addRuleSurfaces(bodySurfaces, routeBody);
+            }
+        }
+
         for (VirtualPatchRule rule : rules) {
-            if (rule.routeGlob() == null || rule.routeGlob().trim().isEmpty()) {
-                continue;
-            }
-            if (rule.service() != null && !rule.service().isEmpty() && !"*".equals(rule.service()) && !rule.service().equals(this.service)) {
-                continue;
-            }
-            String ruleMethod = rule.method() == null ? "" : rule.method().trim();
-            if (!ruleMethod.isEmpty() && !"*".equals(ruleMethod)
-                && (routeMethod.isEmpty() || !ruleMethod.equalsIgnoreCase(routeMethod))) {
+            if (!ruleRouteMatches(rule, routeMethod, routeForms)) {
                 continue;
             }
             String rulePattern = rule.pattern() == null ? "" : rule.pattern().trim();
@@ -853,30 +1312,37 @@ public final class DoorgooseGuard implements AutoCloseable {
             if (onlyBodyRules && (rulePattern.isEmpty() || !"body".equals(target))) {
                 continue;
             }
-            if (!matchesGlob(rule.routeGlob(), routePath)) {
-                continue;
-            }
             if (!rulePattern.isEmpty()) {
                 if (!isSafeWildcardValue(rulePattern, MAX_RULE_PATTERN_LENGTH)) {
                     continue;
                 }
-                String surface = "";
+                List<String> surfaces = new ArrayList<>();
                 switch (target) {
-                    case "path" -> surface = routePath + "\n" + lenientPercentDecode(routePath);
+                    case "path" -> {
+                        addRuleSurfaces(surfaces, routePath);
+                        addRuleSurfaces(surfaces, cleanPath);
+                        String semiPath = stripSemicolonParts(routePath);
+                        addRuleSurfaces(surfaces, semiPath);
+                        addRuleSurfaces(surfaces, cleanRulePath(semiPath));
+                        addRuleSurfaces(surfaces, stripSemicolonParts(cleanPath));
+                    }
                     case "query" -> {
                         if (!routeQuery.isEmpty()) {
-                            surface = routeQuery + "\n" + lenientPercentDecode(routeQuery);
+                            addRuleSurfaces(surfaces, routeQuery);
                         }
                     }
-                    case "header" -> surface = routeHeaders;
-                    case "body" -> {
-                        if (!routeBody.isEmpty()) {
-                            surface = routeBody + "\n" + lenientPercentDecode(routeBody);
-                        }
-                    }
-                    default -> surface = "";
+                    case "header" -> surfaces.add(routeHeaders);
+                    case "body" -> surfaces.addAll(bodySurfaces);
+                    default -> { }
                 }
-                if (surface.isEmpty() || !matchSafeWildcard(rulePattern, surface, false)) {
+                boolean hit = false;
+                for (String surface : surfaces) {
+                    if (!surface.isEmpty() && matchSafeWildcard(rulePattern, surface, false)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) {
                     continue;
                 }
             }
@@ -897,6 +1363,44 @@ public final class DoorgooseGuard implements AutoCloseable {
             }
         }
         return null;
+    }
+
+    private boolean ruleRouteMatches(VirtualPatchRule rule, String routeMethod, List<String> routeForms) {
+        if (rule.routeGlob() == null || rule.routeGlob().trim().isEmpty()) {
+            return false;
+        }
+        if (rule.service() != null && !rule.service().isEmpty() && !"*".equals(rule.service()) && !rule.service().equals(this.service)) {
+            return false;
+        }
+        String ruleMethod = rule.method() == null ? "" : rule.method().trim();
+        if (!ruleMethod.isEmpty() && !"*".equals(ruleMethod)
+            && (routeMethod.isEmpty() || !ruleMethod.equalsIgnoreCase(routeMethod))) {
+            return false;
+        }
+        for (String form : routeForms) {
+            if (matchesRouteGlob(rule.routeGlob(), form)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** True when a body rule (non-empty pattern, target body) applies to this method and path. */
+    public boolean hasBodyRuleFor(String method, String path) {
+        String m = method == null ? "" : method.trim();
+        String p = routePathFromCtx(path == null ? "" : path);
+        List<String> forms = routeCandidates(p);
+        for (VirtualPatchRule rule : this.virtualPatches) {
+            String pattern = rule.pattern() == null ? "" : rule.pattern().trim();
+            String target = rule.target() == null ? "path" : rule.target().trim().toLowerCase(Locale.ROOT);
+            if (pattern.isEmpty() || !"body".equals(target) || !isSafeWildcardValue(pattern, MAX_RULE_PATTERN_LENGTH)) {
+                continue;
+            }
+            if (ruleRouteMatches(rule, m, forms)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private VirtualPatchRule findMatchingVirtualPatch(String route, boolean blockingOnly) {
@@ -967,6 +1471,93 @@ public final class DoorgooseGuard implements AutoCloseable {
             }
         }
         return true;
+    }
+
+    private static boolean matchesRouteGlob(String glob, String path) {
+        if (glob == null || glob.trim().isEmpty() || path == null) return false;
+        return matchSafeWildcard(glob.trim(), path, true);
+    }
+
+    static String cleanRulePath(String path) {
+        String p = path == null ? "" : path.trim();
+        int schemeIdx = p.indexOf("://");
+        if (schemeIdx > 0 && p.substring(0, schemeIdx).matches("[A-Za-z][A-Za-z0-9+.-]*")) {
+            int slash = p.indexOf('/', schemeIdx + 3);
+            p = slash >= 0 ? p.substring(slash) : "/";
+        }
+        for (int i = 0; i < 3; i++) {
+            String next = decodePercentOnly(p);
+            if (next.equals(p)) break;
+            p = next;
+        }
+        boolean trailing = p.endsWith("/");
+        java.util.ArrayDeque<String> out = new java.util.ArrayDeque<>();
+        for (String part : p.split("/")) {
+            if (part.isEmpty() || ".".equals(part)) continue;
+            if ("..".equals(part)) {
+                if (!out.isEmpty()) out.removeLast();
+            } else {
+                out.addLast(part);
+            }
+        }
+        String result = "/" + String.join("/", out);
+        if (trailing && !result.endsWith("/")) result += "/";
+        return result;
+    }
+
+    /** Adds the text, and its decoded form only when decoding changes it. No joined copy is built. */
+    private static void addRuleSurfaces(List<String> out, String text) {
+        out.add(text);
+        String decoded = lenientPercentDecode(text);
+        if (!decoded.equals(text)) {
+            out.add(decoded);
+        }
+    }
+
+    /** Route forms a rule glob is matched against: raw and cleaned path, with ;-parts removed, each with and without a final slash. */
+    static List<String> routeCandidates(String routePath) {
+        String raw = routePath == null ? "" : routePath;
+        String semi = stripSemicolonParts(raw);
+        LinkedHashSet<String> out = new LinkedHashSet<>();
+        // The last form also drops a ; that was percent encoded and shows only after decoding.
+        String decodedSemi = cleanRulePath(stripSemicolonParts(cleanRulePath(raw)));
+        for (String base : List.of(raw, cleanRulePath(raw), semi, cleanRulePath(semi), decodedSemi)) {
+            out.add(base);
+            if (base.length() > 1 && base.endsWith("/")) {
+                out.add(base.substring(0, base.length() - 1));
+            }
+        }
+        return new ArrayList<>(out);
+    }
+
+    /** Removes ;... from every segment, before any . or .. is resolved. */
+    static String stripSemicolonParts(String path) {
+        String[] parts = path.split("/", -1);
+        StringBuilder sb = new StringBuilder(path.length());
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) sb.append('/');
+            int semi = parts[i].indexOf(';');
+            sb.append(semi >= 0 ? parts[i].substring(0, semi) : parts[i]);
+        }
+        return sb.toString();
+    }
+
+    private static String decodePercentOnly(String raw) {
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c == '%' && i + 2 < raw.length()) {
+                int hi = Character.digit(raw.charAt(i + 1), 16);
+                int lo = Character.digit(raw.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    sb.append((char) ((hi << 4) | lo));
+                    i += 2;
+                    continue;
+                }
+            }
+            sb.append(c);
+        }
+        return sb.toString();
     }
 
     private static boolean matchesGlob(String glob, String path) {
@@ -1206,6 +1797,7 @@ public final class DoorgooseGuard implements AutoCloseable {
 
     public static String lenientPercentDecode(String raw) {
         if (raw == null || raw.isEmpty()) return "";
+        if (raw.indexOf('%') < 0 && raw.indexOf('+') < 0) return raw;
         String cur = raw;
         for (int pass = 0; pass < 2; pass++) {
             StringBuilder sb = new StringBuilder(cur.length());
@@ -1253,6 +1845,8 @@ public final class DoorgooseGuard implements AutoCloseable {
             switch (c) {
                 case '"' -> sb.append("\\\"");
                 case '\\' -> sb.append("\\\\");
+                case '\b' -> sb.append("\\b");
+                case '\f' -> sb.append("\\f");
                 case '\n' -> sb.append("\\n");
                 case '\r' -> sb.append("\\r");
                 case '\t' -> sb.append("\\t");

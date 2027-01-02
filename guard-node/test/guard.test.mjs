@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, sign } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import test from 'node:test'
 import { gunzipSync } from 'node:zlib'
@@ -954,4 +955,123 @@ test('auto-loads signed PolicyBundle from local server with the configured publi
   } finally {
     await new Promise((resolve) => server.close(resolve))
   }
+})
+
+test('signed rules are not passed by filler or by another spelling of the path', async () => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const spki = publicKey.export({ format: 'der', type: 'spki' })
+  const key = Buffer.from(spki.subarray(spki.length - 32)).toString('base64')
+  const rule = { service: 'checkout-api', mode: 'block' }
+  const payload = JSON.stringify({
+    bundleVersion: '2027-01-02#rev1',
+    revision: 1,
+    globalMode: 'block',
+    virtualPatches: [
+      { ...rule, patchId: 'vp_body', routeGlob: '/api/import', target: 'body', pattern: 'evil-marker' },
+      { ...rule, patchId: 'vp_route', routeGlob: '/api/admin/export' },
+    ],
+  })
+  const signature = sign(null, Buffer.from(payload, 'utf8'), privateKey).toString('base64')
+  const guard = initGuard({ service: 'checkout-api', flushIntervalMs: 0, heartbeatIntervalMs: 0 })
+  assert.equal(await guard.applyPolicyBundle(payload, signature, key), true)
+  let received = ''
+  const handler = guard.wrapFetch(async (request) => {
+    received = await request.text()
+    return new Response('ok')
+  })
+  const post = (body) =>
+    handler(new Request('https://checkout.example/api/import', { method: 'POST', headers: { 'content-type': 'text/plain' }, body }))
+
+  for (const size of [20_000, 200_000, 2_000_000]) {
+    assert.equal((await post('a'.repeat(size) + 'evil-marker')).status, 403, `filler ${size}`)
+  }
+  assert.equal(guard.notFullyChecked, 1)
+
+  for (const path of ['/api/%61dmin/export', '/api%2Fadmin%2fexport', '/api%252Fadmin/export', '//api///admin/export', '/api/x%2f..%2fadmin/export', '/api/%2e%2fadmin/export']) {
+    assert.equal(guard.evaluateVirtualPatch(`GET ${path}`)?.allowed, false, path)
+  }
+
+  const large = 'b'.repeat(2_000_000)
+  assert.equal((await post(large)).status, 200)
+  assert.equal(received.length, large.length)
+  assert.equal((await post('{"name":"ordinary"}')).status, 200)
+  assert.equal(guard.evaluateVirtualPatch('GET /api/orders/42'), null)
+  await shutdownGuard()
+})
+
+async function signedGuard(virtualPatches) {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const spki = publicKey.export({ format: 'der', type: 'spki' })
+  const key = Buffer.from(spki.subarray(spki.length - 32)).toString('base64')
+  const payload = JSON.stringify({ bundleVersion: '2027-01-02#rev2', revision: 2, globalMode: 'block', virtualPatches })
+  const signature = sign(null, Buffer.from(payload, 'utf8'), privateKey).toString('base64')
+  const guard = initGuard({ service: 'checkout-api', flushIntervalMs: 0, heartbeatIntervalMs: 0 })
+  assert.equal(await guard.applyPolicyBundle(payload, signature, key), true)
+  return guard
+}
+
+const blockRule = { service: 'checkout-api', mode: 'block' }
+
+test('a body rule on one route does not make another route wait for its body', async () => {
+  const guard = await signedGuard([{ ...blockRule, patchId: 'vp_b', routeGlob: '/api/import', target: 'body', pattern: 'evil-marker' }])
+  const handler = guard.wrapFetch(() => new Response('ok'))
+  const open = new ReadableStream({ start: (c) => c.enqueue(new Uint8Array(100_000).fill(97)) })
+  const request = new Request('https://checkout.example/api/stream', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: open, duplex: 'half' })
+  let timer
+  const late = new Promise((resolve) => { timer = setTimeout(() => resolve('waiting'), 1000) })
+  const result = await Promise.race([handler(request).then((response) => response.status), late])
+  clearTimeout(timer)
+  assert.equal(result, 200)
+  await shutdownGuard()
+})
+
+test('a dot part at the end of a path does not pass a route rule', async () => {
+  const guard = await signedGuard([{ ...blockRule, patchId: 'vp_r', routeGlob: '/api/admin/export' }])
+  assert.equal(guard.evaluateVirtualPatch('GET /api/admin/export/y/..')?.allowed, false)
+  await shutdownGuard()
+})
+
+test('a final slash or a ;part does not pass a route rule', async () => {
+  const guard = await signedGuard([{ ...blockRule, patchId: 'vp_r', routeGlob: '/api/admin/export' }])
+  for (const path of ['/api/admin/export/', '/api/admin;x/export']) {
+    assert.equal(guard.evaluateVirtualPatch(`GET ${path}`)?.allowed, false, path)
+  }
+  await shutdownGuard()
+})
+
+test('a large body is not collected into a second buffer', async () => {
+  const guard = await signedGuard([{ ...blockRule, patchId: 'vp_b', routeGlob: '/api/import', target: 'body', pattern: 'evil-marker' }])
+  const handler = guard.wrapFetch(() => new Response('ok'))
+  let sent = 0
+  const body = new ReadableStream({
+    pull: (c) => (sent++ < 15 ? c.enqueue(new Uint8Array(60_000).fill(97)) : c.close()),
+  })
+  const original = TextDecoder.prototype.decode
+  let largest = 0
+  TextDecoder.prototype.decode = function (input, options) {
+    largest = Math.max(largest, input?.byteLength ?? 0)
+    return original.call(this, input, options)
+  }
+  try {
+    const request = new Request('https://checkout.example/api/import', { method: 'POST', headers: { 'content-type': 'text/plain' }, body, duplex: 'half' })
+    assert.equal((await handler(request)).status, 200)
+  } finally {
+    TextDecoder.prototype.decode = original
+  }
+  assert.ok(largest <= 60_000, `decoded ${largest} bytes at once`)
+  await shutdownGuard()
+})
+
+test('every path in the shared list gets the expected answer', async () => {
+  const { groups } = JSON.parse(readFileSync(new URL('../../guard-path-cases.json', import.meta.url), 'utf8'))
+  const wrong = []
+  for (const group of groups) {
+    const guard = await signedGuard([{ ...blockRule, patchId: 'vp_case', ...group.rule }])
+    for (const { method, path, body, blocked } of group.cases) {
+      const decision = guard.evaluateVirtualPatch(`${method} ${path}`, { method, path, body })
+      if ((decision?.allowed === false) !== blocked) wrong.push(`${group.name}: ${path}`)
+    }
+    await shutdownGuard()
+  }
+  assert.deepEqual(wrong, [])
 })

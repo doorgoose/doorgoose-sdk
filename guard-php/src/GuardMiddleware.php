@@ -43,7 +43,6 @@ final class GuardMiddleware
 
             $headersLines = [];
             $contentType = '';
-            $contentLen = 0;
             if (method_exists($request, 'getHeaders')) {
                 $rawHeaders = $request->getHeaders();
                 if (is_array($rawHeaders)) {
@@ -53,8 +52,6 @@ final class GuardMiddleware
                         $lk = strtolower((string)$hk);
                         if ($lk === 'content-type') {
                             $contentType = $val;
-                        } elseif ($lk === 'content-length') {
-                            $contentLen = (int)$val;
                         }
                     }
                 }
@@ -65,14 +62,13 @@ final class GuardMiddleware
             if ($decision['allowed']
                 && in_array($method, ['POST', 'PUT', 'PATCH'], true)
                 && self::isInspectableBodyContentType($contentType)
-                && $contentLen <= Guard::MAX_BODY_CONTENT_LENGTH
                 && method_exists($request, 'getBody')) {
                 $stream = $request->getBody();
                 $bodySnippet = '';
                 if (is_string($stream)) {
-                    $bodySnippet = substr($stream, 0, $this->guard->getMaxInspectBytes());
+                    $bodySnippet = substr($stream, 0, Guard::MAX_RULE_CHECK_BYTES + 1);
                 } elseif (is_object($stream)) {
-                    $bodySnippet = self::readBodySnippet($stream, $this->guard->getMaxInspectBytes());
+                    $bodySnippet = self::readBodySnippet($stream, Guard::MAX_RULE_CHECK_BYTES + 1);
                 }
                 if ($bodySnippet !== '') {
                     $decision = $this->guard->inspectRequest(

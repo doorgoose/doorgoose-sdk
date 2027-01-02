@@ -1,6 +1,6 @@
 {
   "name": "@doorgoose/guard",
-  "version": "0.9.15",
+  "version": "0.9.16",
   "description": "Fail-open in-app RASP & AI/MCP runtime firewall SDK for Node.js (Apache-2.0)",
   "license": "Apache-2.0",
   "type": "module",
@@ -23,7 +23,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test test/guard.test.mjs"
+    "test": "npm run build && node --test test/guard.test.mjs test/bundle-key.test.mjs"
   },
   "repository": {
     "type": "git",

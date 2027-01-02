@@ -18,6 +18,9 @@ internal static class HardeningTests
         StatusSection(seed, pubB64);
         EmptyTargetSection(seed, pubB64);
         PatternSection();
+        RouteSection(seed, pubB64);
+        EncodedRouteSection(seed, pubB64);
+        BodyAllocationSection(seed, pubB64);
         await NoKeySection(seed, pubB64);
         await NetworkSection(seed, pubB64, pub2B64);
         await MiddlewareSection(seed, pubB64);
@@ -132,6 +135,42 @@ internal static class HardeningTests
         Check(guard.ApplyPolicyBundle(bundle, Sig(seed, bundle), pubB64), "target bundle must apply");
         Check(guard.InspectRequest("GET", "/api/t/one", "").Allowed, "an empty target must match nothing");
         Check(!guard.InspectRequest("GET", "/api/t/two", "").Allowed, "a missing target must match the path");
+    }
+
+    private static void RouteSection(byte[] seed, string pubB64)
+    {
+        var bundle = Encoding.UTF8.GetBytes(Bundle(1, null, Rule("route-export", "/api/admin/export", "403", null, null, "GET")));
+        using var guard = new DoorgooseGuard(Opts("route-dotnet", "dg_guard_route_dotnet", pubB64));
+        Check(guard.ApplyPolicyBundle(bundle, Sig(seed, bundle), pubB64), "route bundle must apply");
+        Check(!guard.InspectRequest("GET", "/api/admin/export", "").Allowed, "the plain route must block");
+        Check(!guard.InspectRequest("GET", "/api/admin/export/y/..", "").Allowed, "a path that resolves to /api/admin/export must block");
+        Check(!guard.InspectRequest("GET", "/api/admin/export/", "").Allowed, "a trailing slash must not pass the route");
+        Check(!guard.InspectRequest("GET", "/api/admin;x/export", "").Allowed, "a path parameter must not pass the route");
+    }
+
+    private static void EncodedRouteSection(byte[] seed, string pubB64)
+    {
+        var bundle = Encoding.UTF8.GetBytes(Bundle(1, null, Rule("route-admin", "/api/admin", "403", null, null, "GET") + "," + Rule("route-q", "/api/q", "403", null, null, "GET") + "," + Rule("route-star", "/admin*", "403", null, null, "GET")));
+        using var guard = new DoorgooseGuard(Opts("route-dotnet", "dg_guard_route_dotnet", pubB64));
+        Check(guard.ApplyPolicyBundle(bundle, Sig(seed, bundle), pubB64), "encoded route bundle must apply");
+        Check(!guard.InspectRequest("GET", "/api/a%3F/../admin", "").Allowed, "a decoded ? in the path must stay part of the path, so /api/a%3F/../admin must block");
+        Check(guard.InspectRequest("GET", "/api/q%3F/other", "").Allowed, "a decoded ? must not cut the path, so /api/q%3F/other must not match /api/q");
+        Check(guard.InspectRequest("GET", "/x%20/admin/page", "").Allowed, "a decoded space must not cut the path, so /x%20/admin/page must not match /admin*");
+    }
+
+    private static void BodyAllocationSection(byte[] seed, string pubB64)
+    {
+        var bundle = Encoding.UTF8.GetBytes(Bundle(1, null, Rule("body-marker", "/api/body", "403", "body", "evilmarker", "POST")));
+        using var guard = new DoorgooseGuard(Opts("body-dotnet", "dg_guard_body_dotnet", pubB64));
+        Check(guard.ApplyPolicyBundle(bundle, Sig(seed, bundle), pubB64), "body bundle must apply");
+        var big = new string('a', 900_000);
+        guard.InspectRequest("POST", "/api/body", "", null, null, big, true);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var clean = guard.InspectRequest("POST", "/api/body", "", null, null, big, true);
+        var used = GC.GetAllocatedBytesForCurrentThread() - before;
+        Check(clean.Allowed, "a clean 900 KB body must pass");
+        Check(used < 1_000_000, $"a 900 KB body with no % or + must not be copied, allocated {used} bytes");
+        Check(!guard.InspectRequest("POST", "/api/body", "", null, null, big + "evilmarker", true).Allowed, "the body rule must still see the end of a large body");
     }
 
     private static void PatternSection()
@@ -339,11 +378,16 @@ internal static class HardeningTests
         Check(small.StatusCode == 403 && !reached, $"a small body without a length must be inspected, got status {small.StatusCode}");
 
         reached = false;
-        var bigBody = "evilmarker" + new string('a', 70000);
-        var big = new GuardHttpContext { Method = "POST", Path = "/api/mw", Body = bigBody };
+        var big = new GuardHttpContext { Method = "POST", Path = "/api/mw", Body = "evilmarker" + new string('a', 70000) };
         big.Headers["Content-Type"] = "application/json";
         await middleware.InvokeAsync(big);
-        Check(big.StatusCode == 200 && reached && big.Body == bigBody,
-            "a body over the limit without a length is not inspected and reaches the app unchanged");
+        Check(big.StatusCode == 403 && !reached, "a rule must see a large body");
+
+        var cleanBody = new string('a', 70000);
+        var clean = new GuardHttpContext { Method = "POST", Path = "/api/mw", Body = cleanBody };
+        clean.Headers["Content-Type"] = "application/json";
+        await middleware.InvokeAsync(clean);
+        Check(clean.StatusCode == 200 && reached && clean.Body == cleanBody,
+            "a large clean body reaches the app unchanged");
     }
 }

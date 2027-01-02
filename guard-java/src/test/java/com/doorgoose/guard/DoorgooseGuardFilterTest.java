@@ -125,7 +125,7 @@ public final class DoorgooseGuardFilterTest {
                 throw new AssertionError("Expected chunked body to hit body rule, status=" + status.get() + " body=" + body.get());
             }
 
-            // 5. Chunked body over the limit is not inspected, the chain still gets the request
+            // 5. An oversized chunked body that starts with the rule marker is refused by the body rule, chain not called
             AtomicInteger seenMax = new AtomicInteger(-1);
             status.set(200);
             chainCalled.set(false);
@@ -143,10 +143,31 @@ public final class DoorgooseGuardFilterTest {
                 response,
                 () -> chainCalled.set(true)
             );
-            if (seenMax.get() != limit + 1 || !chainCalled.get() || status.get() != 200) {
-                throw new AssertionError("Expected oversized chunked body to pass unread, max=" + seenMax.get() + " status=" + status.get());
+            if (seenMax.get() != DoorgooseGuard.RULE_BODY_READ_MAX_BYTES + 1 || chainCalled.get() || status.get() != 451 || !body.get().contains("\"vp_body\"")) {
+                throw new AssertionError("Expected oversized chunked body starting with is_admin=true to be refused with 451, max=" + seenMax.get() + " status=" + status.get() + " chain=" + chainCalled.get());
             }
 
+            // 7. A body rule on /api/profile does not make a large chunked body on another route read to 8 MiB
+            AtomicInteger seenOther = new AtomicInteger(-1);
+            status.set(200);
+            chainCalled.set(false);
+            filter.doFilter(
+                new DoorgooseGuardFilter.HttpRequestAdapter() {
+                    public String getMethod() { return "POST"; }
+                    public String getRequestURI() { return "/api/other"; }
+                    public String getQueryString() { return ""; }
+                    public String getContentType() { return "application/x-www-form-urlencoded"; }
+                    public String getBodyUpTo(int max) {
+                        seenOther.set(max);
+                        return "x".repeat(limit + 1);
+                    }
+                },
+                response,
+                () -> chainCalled.set(true)
+            );
+            if (seenOther.get() != limit + 1 || !chainCalled.get() || status.get() != 200) {
+                throw new AssertionError("Expected large chunked body on a route without body rule to read at most " + (limit + 1) + ", max=" + seenOther.get());
+            }
             // 6. A rule status of 200 is not used as-is: the request is refused with 403
             byte[] bundle3 = (
                 "{\"bundleVersion\":\"v2\",\"revision\":3,\"virtualPatches\":["
@@ -174,6 +195,6 @@ public final class DoorgooseGuardFilterTest {
                 throw new AssertionError("Expected rule status 200 to be refused with 403, status=" + status.get());
             }
         }
-        System.out.println("DoorgooseGuardFilterTest PASSED (6/6)");
+        System.out.println("DoorgooseGuardFilterTest PASSED (7/7)");
     }
 }

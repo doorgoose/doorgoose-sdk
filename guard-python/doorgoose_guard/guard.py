@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import atexit
 import base64
+from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import random
 import re
+import secrets
 import socket
+import stat
 import threading
 import time
 import urllib.error
@@ -40,8 +44,12 @@ _MAX_RULE_PATTERN_LENGTH = 128
 _MAX_RULE_PATH_LENGTH = 200
 _MAX_RULE_WILDCARDS = 4
 _DEFAULT_MAX_INSPECT_BYTES = 16384
+_RULE_CHECK_MIN_BYTES = 1048576
+_BODY_RULE_READ_BYTES = 8 * 1024 * 1024
 _MAX_BODY_CONTENT_LENGTH = 65536
 _MAX_BUNDLE_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_STATE_FILE_BYTES = 64 * 1024
+_ED25519_SPKI_PREFIX = bytes([0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00])
 _UNSAFE_WILDCARD_CHARS = set("(){}[\\]+?|^$")
 
 _ED25519_P = (1 << 255) - 19
@@ -206,16 +214,93 @@ def _match_safe_wildcard(pattern: str, text_in: str, anchored: bool) -> bool:
     return True
 
 
+def _clean_route_path(path: str, drop_params: bool = False, cut_query: bool = True) -> str:
+    """Normalizes a route path: drops scheme and host, percent-decodes up to 3 times, joins slashes, resolves dot segments."""
+    import re
+    from urllib.parse import unquote as _unquote
+    p = (path or "").strip()
+    if cut_query and "?" in p:
+        p = p.split("?", 1)[0]
+    m = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/]*", p)
+    if m:
+        p = p[m.end():] or "/"
+    for _ in range(3):
+        nxt = _unquote(p)
+        if nxt == p:
+            break
+        p = nxt
+    trailing = p.endswith("/") and len(p) > 1
+    stack: list[str] = []
+    for seg in p.split("/"):
+        if drop_params:
+            seg = seg.split(";", 1)[0]
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if stack:
+                stack.pop()
+            continue
+        stack.append(seg)
+    out = "/" + "/".join(stack)
+    if trailing and stack:
+        out += "/"
+    return out
+
+
+def _drop_path_params(path: str) -> str:
+    """Removes the ';...' parts from every segment of a raw route path."""
+    return "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
+
+
+def _cut_raw_route_path(path: str) -> str:
+    """Drops a leading method (only when the text does not start with '/') and the query from a raw route path. Done before any decoding."""
+    p = (path or "").strip()
+    if not p.startswith("/") and " " in p:
+        p = p.split(" ", 1)[1].strip()
+    if "?" in p:
+        p = p.split("?", 1)[0]
+    return p
+
+
+def _route_path_forms(path: str, raw: bool = True) -> list[str]:
+    """Copies of a route path that route globs are matched against: raw, cleaned, each with ';...' parts dropped, and each also without a final slash."""
+    # raw=True: a raw route string, cut at the method and the query. raw=False: a path the caller already gave as a path, never cut.
+    base_in = _cut_raw_route_path(path) if raw else (path or "").strip()
+    bases = [base_in, _clean_route_path(base_in, cut_query=raw), _drop_path_params(base_in), _clean_route_path(base_in, drop_params=True, cut_query=raw)]
+    forms: list[str] = []
+    for base in bases:
+        for form in (base, base[:-1] if len(base) > 1 and base.endswith("/") else ""):
+            if form and form not in forms:
+                forms.append(form)
+    return forms
+
+
+def _utf8_size_exceeds(text: str, limit: int) -> bool:
+    """True when the UTF-8 size of text is over limit. Encodes only when the size is not already known from the length."""
+    if len(text) > limit:
+        return True
+    if 4 * len(text) <= limit:
+        return False
+    return len(text.encode("utf-8", errors="replace")) > limit
+
+
+def _rule_check_texts(text: str, limit: int) -> list[str]:
+    """Returns the text itself when it fits, else its first and last half-limit bytes as two texts. Encodes only the two ends."""
+    if not _utf8_size_exceeds(text, limit):
+        return [text]
+    half = max(1, limit // 2)
+    # Every character is at least one byte, so the first and last half characters hold the first and last half bytes.
+    head = text[:half].encode("utf-8", errors="replace")[:half]
+    tail = text[-half:].encode("utf-8", errors="replace")[-half:]
+    return [head.decode("utf-8", errors="ignore"), tail.decode("utf-8", errors="ignore")]
+
+
 def _match_route_glob(glob: str, path: str) -> bool:
     clean_glob = glob.strip()
     if not clean_glob:
         return False
-    path_only = path.strip()
-    if " " in path_only:
-        path_only = path_only.split(" ", 1)[1].strip()
-    if "?" in path_only:
-        path_only = path_only.split("?", 1)[0]
-    return _match_safe_wildcard(clean_glob, path_only, True)
+    # The path is already cut at the method and the query. Decoded text is never cut again.
+    return _match_safe_wildcard(clean_glob, path, True)
 
 
 def _bundle_url_from_ingest(ingest_url: str) -> str:
@@ -238,6 +323,84 @@ def _is_inspectable_body_content_type(ct: str) -> bool:
     )
 
 
+def _normalize_public_key_b64(public_key_b64: str) -> str:
+    clean = public_key_b64.strip()
+    try:
+        pub = base64.b64decode(clean, validate=True)
+    except Exception:
+        return clean
+    if len(pub) == 44 and pub.startswith(_ED25519_SPKI_PREFIX):
+        pub = pub[len(_ED25519_SPKI_PREFIX) :]
+    return base64.b64encode(pub).decode("ascii")
+
+
+def _state_file_name(scope_workspace: str, scope_public_key: str) -> str:
+    raw = json.dumps(["v1", scope_workspace, scope_public_key], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    hex_prefix = hashlib.sha256(raw).hexdigest()[:32]
+    return f"guard-revision-{hex_prefix}.json"
+
+
+def _parse_bundle_revision(raw_rev: Any) -> tuple[bool, int | None]:
+    if raw_rev is None:
+        return True, None
+    if isinstance(raw_rev, float) and math.isfinite(raw_rev) and raw_rev.is_integer():
+        raw_rev = int(raw_rev)
+    if isinstance(raw_rev, bool) or not isinstance(raw_rev, int) or raw_rev < 0:
+        return False, None
+    return True, raw_rev
+
+
+def _parse_published_at_ms(value: Any) -> int | None:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith(("Z", "z")):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ms = int(round(dt.timestamp() * 1000))
+        return ms if ms >= 0 else None
+    except ValueError:
+        return None
+
+
+def _parse_persisted_revision_text(raw: str) -> tuple[int | None, int | float | None] | None:
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        return None
+    ok_rev, revision = _parse_bundle_revision(parsed.get("revision"))
+    if not ok_rev:
+        return None
+    raw_pub = parsed.get("publishedAtMs")
+    pub_ms: int | float | None = None
+    if raw_pub is not None:
+        if isinstance(raw_pub, bool) or not isinstance(raw_pub, (int, float)) or not math.isfinite(raw_pub) or raw_pub < 0:
+            return None
+        pub_ms = int(raw_pub) if isinstance(raw_pub, float) and raw_pub.is_integer() else raw_pub
+    if revision is None and pub_ms is None:
+        return None
+    return revision, pub_ms
+
+
+def _is_bundle_older_than(
+    incoming_rev: int | None,
+    incoming_pub_ms: int | float | None,
+    base_rev: int | None,
+    base_pub_ms: int | float | None,
+) -> bool:
+    if base_rev is not None:
+        if incoming_rev is None or incoming_rev < base_rev:
+            return True
+        if incoming_rev > base_rev:
+            return False
+        return base_pub_ms is not None and incoming_pub_ms is not None and incoming_pub_ms < base_pub_ms
+    return base_pub_ms is not None and incoming_pub_ms is not None and incoming_pub_ms < base_pub_ms
+
+
 @dataclass
 class GuardConfig:
     service: str = "python-service"
@@ -245,6 +408,7 @@ class GuardConfig:
     guard_key: str = field(default_factory=lambda: os.environ.get("DOORGOOSE_GUARD_KEY", "").strip())
     public_key: str = field(default_factory=lambda: os.environ.get("DOORGOOSE_GUARD_PUBLIC_KEY", "").strip())
     workspace_id: str = ""  # optional; when set, a signed rule set for another workspace is refused
+    state_dir: str = field(default_factory=lambda: os.environ.get("DOORGOOSE_GUARD_STATE_DIR", "").strip())
     ingest_url: str = _DEFAULT_INGEST_URL
     flush_interval_s: float = 15.0
     heartbeat_interval_s: float = 60.0
@@ -276,15 +440,21 @@ class DoorgooseGuard:
     def __init__(self, config: GuardConfig | None = None) -> None:
         self.config = config or GuardConfig()
         self._lock = threading.Lock()
+        self._bundle_apply_lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
         self._queue: list[dict[str, Any]] = []
         self._virtual_patches: list[VirtualPatchRule] = []
         self._has_bundle = False
-        self._bundle_revision = 0
+        self._bundle_revision: int | None = None
+        self._bundle_published_at_ms: int | float | None = None
         self._bundle_etag = ""
         self._configured_public_key = (self.config.public_key or "").strip()
         self._workspace_id = (self.config.workspace_id or "").strip()
+        self._state_dir = (self.config.state_dir or "").strip()
         self._no_key_warned = False
+        self._rule_partial_count = 0
+        self._state_warned_keys: set[str] = set()
+        self._persisted_revisions: dict[str, tuple[int | None, int | float | None] | None] = {}
         self._consecutive_failures = 0
         self._circuit_open_until = 0.0
         self._stopped = False
@@ -304,6 +474,39 @@ class DoorgooseGuard:
 
     def _inspect_limit(self) -> int:
         return max(512, int(self.config.max_inspect_bytes or _DEFAULT_MAX_INSPECT_BYTES))
+
+    def _rule_in_scope(self, rule: VirtualPatchRule, route_method: str, paths: list[str]) -> bool:
+        """Service, method and route glob checks. Shared by the rule loop and the body-read decision."""
+        if not rule.route_glob.strip():
+            return False
+        if rule.service and rule.service not in ("*", self.config.service):
+            return False
+        rule_method = rule.method.strip()
+        if rule_method and rule_method != "*" and (not route_method or rule_method.upper() != route_method.upper()):
+            return False
+        return any(_match_route_glob(rule.route_glob, p) for p in paths)
+
+    def _body_rules_apply(self, method: str, path: str) -> bool:
+        """True when a body rule with a non-empty pattern is in scope for this method and path."""
+        route_path = (path or "").strip()
+        paths = _route_path_forms(route_path, raw=False)
+        route_method = (method or "").strip()
+        with self._lock:
+            rules = list(self._virtual_patches)
+        for rule in rules:
+            if not rule.pattern.strip() or (rule.target or "").strip().lower() != "body":
+                continue
+            if self._rule_in_scope(rule, route_method, paths):
+                return True
+        return False
+
+    def _body_read_limit(self, method: str = "", path: str = "") -> int:
+        if self._body_rules_apply(method, path):
+            return max(_BODY_RULE_READ_BYTES, self._inspect_limit())
+        return self._inspect_limit()
+
+    def rule_not_fully_checked_count(self) -> int:
+        return getattr(self, "_rule_partial_count", 0)
 
     def _warn_missing_public_key_once(self) -> None:
         with self._lock:
@@ -352,9 +555,10 @@ class DoorgooseGuard:
             ai_cfg = doc.get("aiMcpGuardrails") or {}
             if isinstance(ai_cfg, dict) and ai_cfg.get("reversibleTokenization") is True:
                 return False
-            revision = int(doc.get("revision") or 0)
-            if revision < 0:
+            ok_rev, incoming_rev = _parse_bundle_revision(doc.get("revision"))
+            if not ok_rev:
                 return False
+            incoming_pub_ms = _parse_published_at_ms(doc.get("publishedAt"))
             rules: list[VirtualPatchRule] = []
             for item in doc.get("virtualPatches") or []:
                 if not isinstance(item, dict):
@@ -391,17 +595,144 @@ class DoorgooseGuard:
                         pattern=pattern,
                     )
                 )
-            with self._lock:
-                if self._has_bundle and revision < self._bundle_revision:
+            with self._bundle_apply_lock:
+                state_key = ""
+                persisted: tuple[int | None, int | float | None] | None = None
+                if self._state_dir:
+                    state_key = self._resolve_state_key(doc, public_key_b64)
+                    persisted = self._load_persisted_revision(state_key)
+                if self._is_older_bundle(incoming_rev, incoming_pub_ms, persisted):
                     return False
-                self._virtual_patches = rules
-                self._has_bundle = True
-                self._bundle_revision = revision
-                if new_etag:
-                    self._bundle_etag = new_etag
+                with self._lock:
+                    self._virtual_patches = rules
+                    self._has_bundle = True
+                    if incoming_rev is not None:
+                        self._bundle_revision = incoming_rev
+                    if incoming_pub_ms is not None:
+                        self._bundle_published_at_ms = incoming_pub_ms
+                    if new_etag:
+                        self._bundle_etag = new_etag
+                if self._state_dir and state_key:
+                    self._save_persisted_revision(state_key, incoming_rev, incoming_pub_ms, persisted)
             return True
         except Exception:
             return False
+
+    def _warn_state_once(self, warn_key: str, message: str) -> None:
+        if warn_key in self._state_warned_keys:
+            return
+        self._state_warned_keys.add(warn_key)
+        try:
+            _LOG.warning(message)
+        except Exception:
+            pass
+
+    def _resolve_state_key(self, doc: dict[str, Any], public_key_b64: str) -> str:
+        raw_ws = doc.get("workspaceId")
+        bundle_ws = raw_ws.strip() if isinstance(raw_ws, str) else ""
+        scope_workspace = self._workspace_id or bundle_ws or (self.config.guard_key or "").strip()
+        scope_key = _normalize_public_key_b64(public_key_b64)
+        return _state_file_name(scope_workspace, scope_key)
+
+    def _is_older_bundle(
+        self,
+        incoming_rev: int | None,
+        incoming_pub_ms: int | float | None,
+        persisted: tuple[int | None, int | float | None] | None,
+    ) -> bool:
+        with self._lock:
+            has_bundle = self._has_bundle
+            cur_rev = self._bundle_revision
+            cur_pub_ms = self._bundle_published_at_ms
+        if has_bundle and _is_bundle_older_than(incoming_rev, incoming_pub_ms, cur_rev, cur_pub_ms):
+            return True
+        if persisted is not None and _is_bundle_older_than(incoming_rev, incoming_pub_ms, persisted[0], persisted[1]):
+            return True
+        return False
+
+    def _load_persisted_revision(self, state_key: str) -> tuple[int | None, int | float | None] | None:
+        if state_key in self._persisted_revisions:
+            return self._persisted_revisions[state_key]
+        file_path = os.path.join(self._state_dir, state_key)
+        fd: int | None = None
+        parsed: tuple[int | None, int | float | None] | None = None
+        warn_msg = ""
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(file_path, flags)
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_size <= _MAX_STATE_FILE_BYTES:
+                with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                    fd = None
+                    text = fh.read(_MAX_STATE_FILE_BYTES + 1)
+                if len(text.encode("utf-8", errors="replace")) <= _MAX_STATE_FILE_BYTES:
+                    parsed = _parse_persisted_revision_text(text)
+            if parsed is None:
+                warn_msg = f"doorgoose guard: ignoring broken revision file in {self._state_dir}"
+        except FileNotFoundError:
+            parsed = None
+        except Exception:
+            warn_msg = f"doorgoose guard: could not read revision file in {self._state_dir}; ignoring saved state"
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if warn_msg:
+            self._warn_state_once(f"read:{state_key}", warn_msg)
+        self._persisted_revisions[state_key] = parsed
+        return parsed
+
+    def _save_persisted_revision(
+        self,
+        state_key: str,
+        incoming_rev: int | None,
+        incoming_pub_ms: int | float | None,
+        prior: tuple[int | None, int | float | None] | None,
+    ) -> None:
+        if incoming_rev is None and incoming_pub_ms is None:
+            return
+        if (
+            prior is not None
+            and prior[0] == incoming_rev
+            and (incoming_pub_ms is None or (prior[1] is not None and prior[1] >= incoming_pub_ms))
+        ):
+            return
+        file_path = os.path.join(self._state_dir, state_key)
+        tmp_name = f".{state_key}.tmp-{os.getpid()}-{threading.get_ident()}-{secrets.token_hex(6)}"
+        tmp_path = os.path.join(self._state_dir, tmp_name)
+        payload_obj: dict[str, Any] = {"version": 1, "revision": incoming_rev}
+        if incoming_pub_ms is not None:
+            payload_obj["publishedAtMs"] = incoming_pub_ms
+        body = json.dumps(payload_obj, separators=(",", ":")) + "\n"
+        fd: int | None = None
+        try:
+            os.makedirs(self._state_dir, mode=0o700, exist_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp_path, flags, 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = None
+                fh.write(body)
+                fh.flush()
+            os.replace(tmp_path, file_path)
+            self._persisted_revisions[state_key] = (incoming_rev, incoming_pub_ms)
+        except Exception:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            self._warn_state_once(
+                f"write:{state_key}",
+                f"doorgoose guard: could not write revision file in {self._state_dir}; continuing without saving",
+            )
 
     def refresh_bundle(self) -> bool:
         """Fetches GET {base}/api/v1/guard/bundle. Signed rule sets are checked only against the configured public_key."""
@@ -517,11 +848,8 @@ class DoorgooseGuard:
             parsed_path, parsed_query = parsed_path.split("?", 1)
 
         route_method = (method or parsed_method).strip()
+        path_given = bool(path)
         route_path = (path or parsed_path).strip()
-        if "?" in route_path:
-            route_path, q_from_path = route_path.split("?", 1)
-            if not query:
-                query = q_from_path
         effective_query = query if query else parsed_query
 
         if isinstance(headers, dict):
@@ -529,36 +857,48 @@ class DoorgooseGuard:
         else:
             headers_text = headers or ""
 
+        rule_limit = max(_RULE_CHECK_MIN_BYTES, self._inspect_limit())
+        clean_route_path = _clean_route_path(route_path, cut_query=not path_given)
+        partial_counted = False
+        paths = _route_path_forms(route_path, raw=not path_given)
         for rule in rules:
-            if not rule.route_glob.strip():
-                continue
-            if rule.service and rule.service not in ("*", self.config.service):
-                continue
-            rule_method = rule.method.strip()
-            if rule_method and rule_method != "*" and (not route_method or rule_method.upper() != route_method.upper()):
-                continue
             rule_pattern = rule.pattern.strip()
             target = "path" if rule.target is None else rule.target.strip().lower()
             if only_body_rules and (not rule_pattern or target != "body"):
                 continue
-            if not _match_route_glob(rule.route_glob, route_path):
+            if not self._rule_in_scope(rule, route_method, paths):
                 continue
             if rule_pattern:
                 if not _is_safe_wildcard_value(rule_pattern, _MAX_RULE_PATTERN_LENGTH):
                     continue
-                surface = ""
+                source = ""
                 if target == "path":
-                    surface = f"{route_path}\n{_lenient_decode(route_path)}"
+                    source = route_path
                 elif target == "query":
-                    if effective_query:
-                        surface = f"{effective_query}\n{_lenient_decode(effective_query)}"
+                    source = effective_query
                 elif target == "header":
-                    surface = headers_text
+                    source = headers_text
                 elif target == "body":
-                    if body:
-                        surface = f"{body}\n{_lenient_decode(body)}"
-                surface = _cap_inspect_text(surface, self._inspect_limit())
-                if not surface or not _match_safe_wildcard(rule_pattern, surface, False):
+                    source = body
+                if not source:
+                    continue
+                if _utf8_size_exceeds(source, rule_limit) and not partial_counted:
+                    self._rule_partial_count += 1
+                    partial_counted = True
+                texts = []
+                for part in _rule_check_texts(source, rule_limit):
+                    texts.append(part)
+                    # Decoding can only change text that has a % or a +. Unchanged text is not copied again.
+                    if "%" in part or "+" in part:
+                        decoded = _lenient_decode(part)
+                        if decoded != part:
+                            texts.append(decoded)
+                if target == "path":
+                    texts.append(clean_route_path)
+                    # Path patterns also match the path without ';...' parts, raw and cleaned.
+                    texts.append(_drop_path_params(route_path))
+                    texts.append(_clean_route_path(route_path, drop_params=True, cut_query=not path_given))
+                if not any(_match_safe_wildcard(rule_pattern, x, False) for x in texts if x):
                     continue
 
             lat_us = max(1, (time.perf_counter_ns() - start_ns) // 1000)
@@ -838,6 +1178,14 @@ def _lenient_decode(raw: str) -> str:
     return cur
 
 
+def _builtin_body_text(body: str, content_len: int, limit: int) -> str:
+    """What the built-in checks see of a body. A large body is for signed rules only."""
+    if content_len > _MAX_BODY_CONTENT_LENGTH:
+        return " "
+    head = body[:limit]
+    return f"{head} {_lenient_decode(head)}"
+
+
 def _format_asgi_headers(raw_headers: Any) -> tuple[str, str, int]:
     lines: list[str] = []
     content_type = ""
@@ -905,35 +1253,40 @@ class ASGIGuardMiddleware:
                 query=qs,
                 headers=headers_text,
             )
-            if dec.allowed and method in ("POST", "PUT", "PATCH") and _is_inspectable_body_content_type(content_type) and content_len <= _MAX_BODY_CONTENT_LENGTH:
-                buffered: list[dict[str, Any]] = []
-                max_bytes = self.guard._inspect_limit()
-                chunks: list[bytes] = []
-                total = 0
+            if dec.allowed and method in ("POST", "PUT", "PATCH") and _is_inspectable_body_content_type(content_type) and (content_len <= _MAX_BODY_CONTENT_LENGTH or self.guard._body_rules_apply(method, path)):
+                max_bytes = self.guard._body_read_limit(method, path)
+                body_buf = bytearray()
+                requests_read = 0
+                ended_with: dict[str, Any] | None = None
                 more_body = True
-                while more_body and total < max_bytes and len(buffered) < _MAX_BODY_READ_MESSAGES:
+                while more_body and len(body_buf) < max_bytes:
                     msg = await receive()
-                    buffered.append(msg)
                     if msg.get("type") != "http.request":
+                        ended_with = msg
                         break
+                    requests_read += 1
                     chunk = msg.get("body") or b""
-                    if chunk:
-                        rem = max_bytes - total
-                        chunks.append(chunk[:rem])
-                        total += min(len(chunk), rem)
+                    body_buf.extend(chunk)
                     more_body = bool(msg.get("more_body", False))
 
+                # The app must still get every byte, so the joined body replays in full. Only the inspected part is capped.
+                replay: list[dict[str, Any]] = []
+                if requests_read:
+                    replay.append({"type": "http.request", "body": bytes(body_buf), "more_body": more_body})
+                if ended_with is not None:
+                    replay.append(ended_with)
+
                 async def _replay() -> dict[str, Any]:
-                    if buffered:
-                        return buffered.pop(0)
+                    if replay:
+                        return replay.pop(0)
                     return await receive()
 
                 replay_receive = _replay
-                body_snippet = b"".join(chunks).decode("utf-8", errors="ignore")
+                body_snippet = bytes(body_buf[:max_bytes]).decode("utf-8", errors="ignore")
                 if body_snippet:
                     dec = self.guard.inspect_request(
                         route,
-                        f"{body_snippet} {_lenient_decode(body_snippet)}",
+                        _builtin_body_text(body_snippet, content_len, self.guard._inspect_limit()),
                         method=method,
                         path=path,
                         query=qs,
@@ -979,20 +1332,29 @@ class WSGIGuardMiddleware:
                 query=qs,
                 headers=headers_text,
             )
-            if dec.allowed and method in ("POST", "PUT", "PATCH") and _is_inspectable_body_content_type(content_type) and content_len <= _MAX_BODY_CONTENT_LENGTH:
+            if dec.allowed and method in ("POST", "PUT", "PATCH") and _is_inspectable_body_content_type(content_type) and (content_len <= _MAX_BODY_CONTENT_LENGTH or self.guard._body_rules_apply(method, path)):
                 wsgi_in = environ.get("wsgi.input")
                 if wsgi_in is not None:
-                    max_bytes = self.guard._inspect_limit()
-                    to_read = min(content_len, max_bytes) if content_len > 0 else max_bytes
-                    raw_body = wsgi_in.read(to_read)
-                    if isinstance(raw_body, str):
-                        raw_body = raw_body.encode("utf-8", errors="ignore")
+                    max_bytes = self.guard._body_read_limit(method, path)
+                    # Read in 64 KB pieces up to the limit. Never reserve the whole Content-Length up front.
+                    cap = min(content_len, max_bytes) if content_len > 0 else max_bytes
+                    pieces: list[bytes] = []
+                    got = 0
+                    while got < cap:
+                        piece = wsgi_in.read(min(_BUNDLE_READ_CHUNK, cap - got))
+                        if isinstance(piece, str):
+                            piece = piece.encode("utf-8", errors="ignore")
+                        if not piece:
+                            break
+                        pieces.append(piece)
+                        got += len(piece)
+                    raw_body = b"".join(pieces)
                     if raw_body:
                         environ["wsgi.input"] = _ReplayedBodyInput(raw_body, wsgi_in)
                         body_snippet = raw_body.decode("utf-8", errors="ignore")
                         dec = self.guard.inspect_request(
                             route,
-                            f"{body_snippet} {_lenient_decode(body_snippet)}",
+                            _builtin_body_text(body_snippet, content_len, self.guard._inspect_limit()),
                             method=method,
                             path=path,
                             query=qs,
@@ -1019,7 +1381,6 @@ class WSGIGuardMiddleware:
 _LOG = logging.getLogger("doorgoose_guard")
 _BUNDLE_READ_CHUNK = 64 * 1024
 _MAX_INGEST_RESPONSE_BYTES = 64 * 1024
-_MAX_BODY_READ_MESSAGES = 1024
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):

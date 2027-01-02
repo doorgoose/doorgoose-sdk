@@ -250,6 +250,34 @@ public static class Program
 
             var okCtx = new GuardHttpContext { Method = "GET", Path = "/health", QueryString = "ok=1" };
             await mw.InvokeAsync(okCtx);
+
+            {
+                var (hSeed, hPub) = Ed25519TestSigner.KeyPair(Encoding.UTF8.GetBytes("doorgoose-dotnet-hole-test-001"));
+                var hPubB64 = Convert.ToBase64String(hPub);
+                var hJson = "{\"bundleVersion\":\"hole#1\",\"revision\":1,\"virtualPatches\":[{\"patchId\":\"vp_body\",\"service\":\"*\",\"mode\":\"block\",\"routeGlob\":\"/api/upload\",\"target\":\"body\",\"pattern\":\"evilmarker\",\"responseStatus\":403},{\"patchId\":\"vp_route\",\"service\":\"*\",\"mode\":\"block\",\"routeGlob\":\"/api/x\",\"responseStatus\":403}],\"aiMcpGuardrails\":{\"reversibleTokenization\":false}}";
+                var hBytes = Encoding.UTF8.GetBytes(hJson);
+                var hSig = Convert.ToBase64String(Ed25519TestSigner.Sign(hSeed, hBytes));
+                var g2 = new DoorgooseGuard(new GuardOptions { Service = "svc", Key = "", Mode = "block" });
+                Assert(g2.ApplyPolicyBundle(hBytes, hSig, hPubB64), "Hole test bundle must apply");
+
+                foreach (var size in new[] { 20 * 1024, 700 * 1024, 1536 * 1024 })
+                {
+                    var mw2 = new DoorgooseGuardMiddleware(g2, _ => Task.CompletedTask);
+                    var bodyCtx = new GuardHttpContext { Method = "POST", Path = "/api/upload" };
+                    bodyCtx.Headers["Content-Type"] = "application/json";
+                    bodyCtx.Body = new string('a', size) + "evilmarker";
+                    await mw2.InvokeAsync(bodyCtx);
+                    Assert(bodyCtx.StatusCode == 403 && bodyCtx.ResponseBody.Contains("vp_body"), $"Body rule must block {size} byte body");
+                }
+                Assert(g2.NotFullyCheckedRequests >= 1, "Too-long request must be counted once as not fully checked");
+
+                foreach (var p in new[] { "/api/%2e/x", "/api//x", "/api/a/../x", "/api%2Fx", "/api%252Fx", "/api/x" })
+                {
+                    var rd = g2.InspectRequest("GET", p, "");
+                    Assert(!rd.Allowed && rd.RuleId == "vp_route", $"Route rule must block {p}");
+                }
+                Assert(g2.InspectRequest("GET", "/health", "").Allowed, "Ordinary request must pass");
+            }
             Assert(okCtx.StatusCode == 200 && nextCalled, "Middleware must allow clean request");
 
             var deadline = DateTimeOffset.UtcNow.AddSeconds(2);
@@ -348,6 +376,33 @@ public static class Program
             }
         }
 
+        // The path list shared by all guard libraries, one signed block rule for each group
+        var pathCases = Path.Combine(Path.GetDirectoryName(casesPath)!, "guard-path-cases.json");
+        var wrongPaths = new List<string>();
+        using (var pathDoc = JsonDocument.Parse(File.ReadAllBytes(pathCases)))
+        {
+            foreach (var group in pathDoc.RootElement.GetProperty("groups").EnumerateArray())
+            {
+                var rule = new Dictionary<string, object> { ["patchId"] = "vp_case", ["service"] = "*", ["mode"] = "block", ["responseStatus"] = 403 };
+                foreach (var prop in group.GetProperty("rule").EnumerateObject()) rule[prop.Name] = prop.Value.GetString()!;
+                var bytes = JsonSerializer.SerializeToUtf8Bytes(new { bundleVersion = "test#1", revision = 1, virtualPatches = new[] { rule } });
+                using var pathGuard = new DoorgooseGuard(new GuardOptions { Service = "checkout-api", Key = "", Mode = "block" });
+                Assert(pathGuard.ApplyPolicyBundle(bytes, Convert.ToBase64String(Ed25519TestSigner.Sign(seed1, bytes)), pub1B64), "Path case bundle must apply");
+                foreach (var c in group.GetProperty("cases").EnumerateArray())
+                {
+                    var casePath = c.GetProperty("path").GetString()!;
+                    var reached = false;
+                    var app = new DoorgooseGuardMiddleware(pathGuard, _ => { reached = true; return Task.CompletedTask; });
+                    var body = c.GetProperty("body").GetString() ?? "";
+                    var http = new GuardHttpContext { Method = c.GetProperty("method").GetString()!, Path = casePath, Body = body };
+                    http.Headers["Content-Type"] = "text/plain";
+                    await app.InvokeAsync(http);
+                    if (reached == c.GetProperty("blocked").GetBoolean()) wrongPaths.Add($"{group.GetProperty("name").GetString()}: {casePath}");
+                }
+            }
+        }
+        Assert(wrongPaths.Count == 0, "Wrong answers for " + string.Join(" | ", wrongPaths));
+
         // Bundle feed contract: ETag/304, older rejection, bad sig, key change refusal, 401, configured key pinning
         var (seed2, pub2) = Ed25519TestSigner.KeyPair(Encoding.UTF8.GetBytes("doorgoose-dotnet-shared-test-002"));
         var pub2B64 = Convert.ToBase64String(pub2);
@@ -442,6 +497,7 @@ public static class Program
         }
 
         await HardeningTests.RunAsync(seed1, pub1B64);
+        await RevisionStateTests.RunAsync(seed1, pub1B64);
         Console.WriteLine("Doorgoose.Guard .NET tests PASSED");
         return 0;
     }

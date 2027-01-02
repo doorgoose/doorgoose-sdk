@@ -49,14 +49,24 @@ public final class DoorgooseGuardFilter {
             || lower.contains("text/plain");
     }
 
-    private static String readBodyForInspection(HttpRequestAdapter req) {
+    private String readBodyForInspection(HttpRequestAdapter req, String method, String uri) {
+        boolean ruleBody = guard.hasBodyRuleFor(method, uri);
+        int limit = ruleBody ? DoorgooseGuard.RULE_BODY_READ_MAX_BYTES : DoorgooseGuard.MAX_BODY_CONTENT_LENGTH;
         long length = req.getContentLength();
-        int limit = DoorgooseGuard.MAX_BODY_CONTENT_LENGTH;
-        if (length >= 0) {
-            return length <= limit ? req.getBody() : null;
+        if (length >= 0 && length <= limit) {
+            return req.getBody();
+        }
+        if (length >= 0 && !ruleBody) {
+            return null;
         }
         String body = req.getBodyUpTo(limit + 1);
-        return body != null && body.length() <= limit ? body : null;
+        if (body == null) {
+            return null;
+        }
+        if (!ruleBody) {
+            return body.length() <= limit ? body : null;
+        }
+        return body.length() > limit ? body.substring(0, limit) : body;
     }
 
     public void doFilter(HttpRequestAdapter req, HttpResponseAdapter res, FilterChainAdapter chain) throws Exception {
@@ -76,11 +86,13 @@ public final class DoorgooseGuardFilter {
             if (!dec.blocked()
                 && ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method))
                 && isInspectableBodyContentType(req.getContentType())) {
-                String rawBody = readBodyForInspection(req);
+                String rawBody = readBodyForInspection(req, method, uri);
                 if (rawBody != null && !rawBody.isEmpty()) {
                     int cap = guard.getMaxInspectBytes();
-                    String bodySnippet = rawBody.length() > cap ? rawBody.substring(0, cap) : rawBody;
-                    DoorgooseGuard.RequestContext bodyCtx = new DoorgooseGuard.RequestContext(method, uri, qs, headersText, bodySnippet);
+                    // Large bodies are for signed rules only.
+                    String bodySnippet = rawBody.length() > DoorgooseGuard.MAX_BODY_CONTENT_LENGTH ? ""
+                        : rawBody.length() > cap ? rawBody.substring(0, cap) : rawBody;
+                    DoorgooseGuard.RequestContext bodyCtx = new DoorgooseGuard.RequestContext(method, uri, qs, headersText, rawBody);
                     dec = guard.inspectRequestInternal(
                         method,
                         uri,
