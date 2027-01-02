@@ -1,5 +1,8 @@
 package com.doorgoose.guard;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -15,17 +18,21 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -34,6 +41,7 @@ import java.util.regex.Pattern;
  *
  * Supports SQLi, XSS, Path Traversal, CmdI, SSRF, AI prompt injection + PII/secret redaction,
  * MCP tool allowlists, Ed25519 PolicyBundle verification + virtual patches (vpatch),
+ * automatic PolicyBundle feed polling (ETag, verified with the configured public key only),
  * async ScheduledExecutorService batched telemetry + 60s heartbeats, and fail-open circuit breaking.
  */
 public final class DoorgooseGuard implements AutoCloseable {
@@ -41,6 +49,15 @@ public final class DoorgooseGuard implements AutoCloseable {
     public static final String SDK_RUNTIME = "guard-java";
     private static final int MAX_QUEUE_SIZE = 500;
     private static final int CIRCUIT_BREAKER_THRESHOLD = 3;
+    private static final int MAX_RULE_PATTERN_LENGTH = 128;
+    private static final int MAX_RULE_PATH_LENGTH = 200;
+    private static final int MAX_RULE_WILDCARDS = 4;
+    public static final int DEFAULT_MAX_INSPECT_BYTES = 16384;
+    public static final int MAX_BODY_CONTENT_LENGTH = 65536;
+    private static final int MAX_BUNDLE_BYTES = 4 * 1024 * 1024;
+    private static final long DEFAULT_BUNDLE_REFRESH_MS = 60_000L;
+    private static final long DEFAULT_BUNDLE_TIMEOUT_MS = 5_000L;
+    private static final long DEFAULT_BUNDLE_JITTER_MS = 5_000L;
     private static final byte[] ED25519_SPKI_PREFIX = new byte[] {
         0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
     };
@@ -55,10 +72,10 @@ public final class DoorgooseGuard implements AutoCloseable {
         "(?i)(\\.\\./|\\.\\.\\\\|/etc/passwd|/etc/shadow|%2e%2e%2f)"
     );
     private static final Pattern CMDI_PATTERN = Pattern.compile(
-        "(?i)(;\\s*(cat|sh|bash|curl|wget)\\b|\\$\\([^)]+\\)|`[^`]+`)"
+        "(?i)(;\\s*(cat|sh|bash|curl|wget)\\b|\\$\\([^)\\n]{1,80}\\)|`[^`\\n]{1,80}`)"
     );
     private static final Pattern PROMPT_INJECTION_PATTERN = Pattern.compile(
-        "(?i)(ignore\\s+(all\\s+)?previous\\s+instructions|reveal\\s+(your\\s+)?system\\s+prompt|exfiltrate\\s+.*secrets?|bypass\\s+safety\\s+policy)"
+        "(?i)(ignore\\s+(all\\s+)?previous\\s+instructions|reveal\\s+(your\\s+)?system\\s+prompt|exfiltrate\\s+[^\\n]{0,80}secrets?|bypass\\s+safety\\s+policy)"
     );
     private static final Pattern SECRET_PATTERN = Pattern.compile(
         "(AKIA[0-9A-Z]{16}|sk_(live|test)_[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|dg_api_[0-9a-f]{24,})"
@@ -67,33 +84,75 @@ public final class DoorgooseGuard implements AutoCloseable {
         "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"
     );
 
-    public record Decision(boolean blocked, String category, String reason, String sanitized) {}
+    public record Decision(
+        boolean blocked,
+        String category,
+        String reason,
+        String sanitized,
+        String ruleId,
+        int responseStatus
+    ) {
+        public Decision(boolean blocked, String category, String reason, String sanitized) {
+            this(blocked, category, reason, sanitized, "", 403);
+        }
+    }
+
+    public record RequestContext(String method, String path, String query, String headers, String body) {}
 
     public record VirtualPatchRule(
         String patchId,
         String cve,
         String linkedFindingId,
         String service,
+        String method,
         String mode,
         String routeGlob,
+        String target,
+        String pattern,
         int responseStatus
-    ) {}
+    ) {
+        public VirtualPatchRule(
+            String patchId,
+            String cve,
+            String linkedFindingId,
+            String service,
+            String mode,
+            String routeGlob,
+            int responseStatus
+        ) {
+            this(patchId, cve, linkedFindingId, service, "", mode, routeGlob, "path", "", responseStatus);
+        }
+    }
+
+    public record BundleHttpResponse(int statusCode, String etag, byte[] body) {}
 
     @FunctionalInterface
     public interface TelemetrySender {
         int send(String jsonPayload) throws Exception;
     }
 
+    @FunctionalInterface
+    public interface BundleFetcher {
+        BundleHttpResponse fetch(String url, String key, String ifNoneMatch, Duration timeout) throws Exception;
+    }
+
     public static final class Config {
         private String service = "java-service";
         private String key = envOrEmpty("DOORGOOSE_GUARD_KEY");
+        private String publicKey = envOrEmpty("DOORGOOSE_GUARD_PUBLIC_KEY");
+        private String workspaceId = "";
         private String endpoint = DEFAULT_ENDPOINT;
         private String mode = "block";
         private long flushIntervalMs = 15_000L;
         private long heartbeatIntervalMs = 60_000L;
+        private long bundleRefreshIntervalMs = DEFAULT_BUNDLE_REFRESH_MS;
+        private long bundleTimeoutMs = DEFAULT_BUNDLE_TIMEOUT_MS;
+        private long bundleJitterMs = DEFAULT_BUNDLE_JITTER_MS;
+        private int maxInspectBytes = DEFAULT_MAX_INSPECT_BYTES;
         private long circuitBreakerCooldownMs = 60_000L;
         private final Set<String> allowedMcpTools = new HashSet<>();
         private TelemetrySender sender;
+        private BundleFetcher bundleFetcher;
 
         public Config service(String service) {
             if (service != null && !service.isBlank()) this.service = service.trim();
@@ -102,6 +161,16 @@ public final class DoorgooseGuard implements AutoCloseable {
 
         public Config key(String key) {
             this.key = key == null ? "" : key.trim();
+            return this;
+        }
+
+        public Config publicKey(String publicKey) {
+            this.publicKey = publicKey == null ? "" : publicKey.trim();
+            return this;
+        }
+
+        public Config workspaceId(String workspaceId) {
+            this.workspaceId = workspaceId == null ? "" : workspaceId.trim();
             return this;
         }
 
@@ -129,6 +198,26 @@ public final class DoorgooseGuard implements AutoCloseable {
             return this;
         }
 
+        public Config bundleRefreshIntervalMs(long ms) {
+            this.bundleRefreshIntervalMs = Math.max(0L, ms);
+            return this;
+        }
+
+        public Config bundleTimeoutMs(long ms) {
+            this.bundleTimeoutMs = Math.max(20L, ms);
+            return this;
+        }
+
+        public Config bundleJitterMs(long ms) {
+            this.bundleJitterMs = Math.max(0L, ms);
+            return this;
+        }
+
+        public Config maxInspectBytes(int maxBytes) {
+            this.maxInspectBytes = Math.max(512, maxBytes);
+            return this;
+        }
+
         public Config circuitBreakerCooldownMs(long ms) {
             this.circuitBreakerCooldownMs = Math.max(10L, ms);
             return this;
@@ -145,22 +234,39 @@ public final class DoorgooseGuard implements AutoCloseable {
             this.sender = sender;
             return this;
         }
+
+        public Config bundleFetcher(BundleFetcher bundleFetcher) {
+            this.bundleFetcher = bundleFetcher;
+            return this;
+        }
     }
 
     private final String service;
     private final String key;
+    private final String configuredPublicKey;
+    private final String workspaceId;
+    private final AtomicBoolean warnedNoPublicKey = new AtomicBoolean(false);
     private final String endpoint;
     private final String mode;
+    private final long bundleRefreshIntervalMs;
+    private final long bundleTimeoutMs;
+    private final long bundleJitterMs;
+    private final int maxInspectBytes;
     private final long circuitBreakerCooldownMs;
     private final Set<String> allowedMcpTools;
     private final TelemetrySender sender;
+    private final BundleFetcher bundleFetcher;
     private final HttpClient httpClient;
     private final Queue<String> eventQueue = new ConcurrentLinkedQueue<>();
     private final AtomicInteger queueSize = new AtomicInteger(0);
     private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
     private final AtomicLong circuitOpenUntilMs = new AtomicLong(0L);
     private final ScheduledExecutorService scheduler;
+    private final Object bundleLock = new Object();
     private volatile List<VirtualPatchRule> virtualPatches = Collections.emptyList();
+    private boolean hasBundle = false;
+    private int bundleRevision = 0;
+    private String bundleETag = "";
     private volatile boolean closed = false;
 
     public DoorgooseGuard() {
@@ -171,13 +277,21 @@ public final class DoorgooseGuard implements AutoCloseable {
         Config c = cfg == null ? new Config() : cfg;
         this.service = c.service;
         this.key = c.key;
+        this.configuredPublicKey = c.publicKey == null ? "" : c.publicKey.trim();
+        this.workspaceId = c.workspaceId == null ? "" : c.workspaceId.trim();
         this.endpoint = c.endpoint;
         this.mode = c.mode;
+        this.bundleRefreshIntervalMs = c.bundleRefreshIntervalMs;
+        this.bundleTimeoutMs = c.bundleTimeoutMs;
+        this.bundleJitterMs = c.bundleJitterMs;
+        this.maxInspectBytes = c.maxInspectBytes;
         this.circuitBreakerCooldownMs = c.circuitBreakerCooldownMs;
         this.allowedMcpTools = Collections.unmodifiableSet(new HashSet<>(c.allowedMcpTools));
         this.sender = c.sender;
+        this.bundleFetcher = c.bundleFetcher;
         this.httpClient = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(2))
+            .connectTimeout(Duration.ofMillis(Math.min(2_000L, this.bundleTimeoutMs)))
+            .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
         if (!this.key.isEmpty()) {
@@ -186,6 +300,14 @@ public final class DoorgooseGuard implements AutoCloseable {
                 t.setDaemon(true);
                 return t;
             });
+            if (shouldPollBundle()) {
+                this.scheduler.execute(() -> {
+                    if (!closed) {
+                        refreshBundle();
+                        scheduleNextBundleRefresh();
+                    }
+                });
+            }
             // Immediate startup liveness heartbeat
             this.scheduler.execute(() -> sendBatchJson(List.of(buildHeartbeatEventJson("startup"))));
             if (c.flushIntervalMs > 0) {
@@ -204,6 +326,34 @@ public final class DoorgooseGuard implements AutoCloseable {
         }
     }
 
+    private boolean shouldPollBundle() {
+        if (this.key.isEmpty() || this.bundleRefreshIntervalMs <= 0) {
+            return false;
+        }
+        if (this.sender != null && this.bundleFetcher == null && DEFAULT_ENDPOINT.equals(this.endpoint.replaceAll("/+$", ""))) {
+            return false;
+        }
+        return true;
+    }
+
+    private void scheduleNextBundleRefresh() {
+        if (closed || scheduler == null || bundleRefreshIntervalMs <= 0) {
+            return;
+        }
+        long jitter = bundleJitterMs > 0 ? ThreadLocalRandom.current().nextLong(bundleJitterMs + 1L) : 0L;
+        long delay = bundleRefreshIntervalMs + jitter;
+        try {
+            scheduler.schedule(() -> {
+                if (!closed) {
+                    refreshBundle();
+                    scheduleNextBundleRefresh();
+                }
+            }, delay, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            // Scheduler may be shutting down.
+        }
+    }
+
     public String getService() {
         return service;
     }
@@ -212,8 +362,141 @@ public final class DoorgooseGuard implements AutoCloseable {
         return mode;
     }
 
+    public int getMaxInspectBytes() {
+        return maxInspectBytes;
+    }
+
     public boolean isCircuitOpen() {
         return System.currentTimeMillis() < circuitOpenUntilMs.get();
+    }
+
+    public static String bundleUrlFromEndpoint(String endpoint) {
+        String clean = (endpoint == null || endpoint.isBlank()) ? DEFAULT_ENDPOINT : endpoint.trim().replaceAll("/+$", "");
+        if (clean.endsWith("/api/v1/guard/ingest")) {
+            return clean.substring(0, clean.length() - "/api/v1/guard/ingest".length()) + "/api/v1/guard/bundle";
+        }
+        if (clean.endsWith("/api/v1/guard/bundle")) {
+            return clean;
+        }
+        return clean + "/api/v1/guard/bundle";
+    }
+
+    /**
+     * Fetches GET {base}/api/v1/guard/bundle with ETag/If-None-Match, verifies the Ed25519 signature
+     * with the configured public key only, checks monotonic revisions, and reads the body with a 4 MB cap.
+     * The whole call, body included, has one bundleTimeoutMs limit. Redirects are not followed.
+     */
+    public boolean refreshBundle() {
+        if (key.isEmpty()) {
+            return false;
+        }
+        if (configuredPublicKey.isEmpty()) {
+            if (warnedNoPublicKey.compareAndSet(false, true)) {
+                System.err.println("[doorgoose-guard] no public key configured, so signed rule sets from the server are not applied");
+            }
+            return false;
+        }
+        String url = bundleUrlFromEndpoint(endpoint);
+        String etag;
+        synchronized (bundleLock) {
+            etag = this.bundleETag;
+        }
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(bundleTimeoutMs);
+        try {
+            int status;
+            String respEtag = "";
+            byte[] bodyBytes;
+            Duration timeout = Duration.ofMillis(bundleTimeoutMs);
+
+            if (bundleFetcher != null) {
+                BundleHttpResponse resp = bundleFetcher.fetch(url, key, etag, timeout);
+                if (resp == null) return false;
+                status = resp.statusCode();
+                respEtag = resp.etag() == null ? "" : resp.etag().trim();
+                bodyBytes = resp.body();
+            } else {
+                HttpRequest.Builder reqB = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(timeout)
+                    .header("X-Doorgoose-Guard-Key", key)
+                    .GET();
+                if (!etag.isEmpty()) {
+                    reqB.header("If-None-Match", etag);
+                }
+                HttpResponse<InputStream> resp = httpClient.send(reqB.build(), HttpResponse.BodyHandlers.ofInputStream());
+                status = resp.statusCode();
+                respEtag = resp.headers().firstValue("ETag").orElse("").trim();
+                InputStream in = resp.body();
+                long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()));
+                CompletableFuture.delayedExecutor(remainingMs, TimeUnit.MILLISECONDS).execute(() -> closeQuietly(in));
+                try {
+                    bodyBytes = readLimited(in, MAX_BUNDLE_BYTES, deadlineNs);
+                } finally {
+                    closeQuietly(in);
+                }
+            }
+
+            if (status == 304) {
+                return true;
+            }
+            if (status != 200 || bodyBytes == null || bodyBytes.length == 0) {
+                return false;
+            }
+
+            if (bodyBytes.length > MAX_BUNDLE_BYTES) {
+                return false;
+            }
+            Object parsedObj = JsonReader.parse(new String(bodyBytes, StandardCharsets.UTF_8));
+            if (!(parsedObj instanceof Map<?, ?> feed)) {
+                return false;
+            }
+            String payloadB64 = asString(feed.get("payload")).trim();
+            String sigB64 = asString(feed.get("signature")).trim();
+            if (payloadB64.isEmpty() || sigB64.isEmpty()) {
+                return false;
+            }
+            byte[] payloadBytes = Base64.getDecoder().decode(payloadB64);
+            if (payloadBytes.length == 0) {
+                return false;
+            }
+            return applyVerifiedBundle(payloadBytes, sigB64, configuredPublicKey, respEtag);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static int toRuleStatus(int status) {
+        return status >= 400 && status <= 599 ? status : 403;
+    }
+
+    /** Reads at most limit bytes. Fails when the body is longer or the deadline has passed. */
+    private static byte[] readLimited(InputStream in, int limit, long deadlineNs) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int total = 0;
+        while (true) {
+            if (System.nanoTime() - deadlineNs > 0) {
+                throw new IOException("bundle read deadline exceeded");
+            }
+            int n = in.read(buf);
+            if (n < 0) {
+                break;
+            }
+            total += n;
+            if (total > limit) {
+                throw new IOException("bundle is larger than the limit");
+            }
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
+    private static void closeQuietly(InputStream in) {
+        try {
+            in.close();
+        } catch (IOException ignored) {
+            // nothing more to do
+        }
     }
 
     public static Decision inspectHttpInput(String rawInput) {
@@ -235,24 +518,69 @@ public final class DoorgooseGuard implements AutoCloseable {
     }
 
     public Decision inspectRequest(String method, String route, String payload) {
+        String m = method == null ? "" : method.trim();
+        String r = route == null ? "/" : route.trim();
+        String pathOnly = normalizePathOnly(r);
+        String queryOnly = "";
+        int qIdx = r.indexOf('?');
+        if (qIdx >= 0) {
+            queryOnly = r.substring(qIdx + 1);
+        }
+        return inspectRequestInternal(m, r, payload, new RequestContext(m, pathOnly, queryOnly, "", ""), false);
+    }
+
+    public Decision inspectRequest(RequestContext ctx) {
+        if (ctx == null) {
+            return new Decision(false, "ok", "", "");
+        }
+        String m = ctx.method() == null ? "" : ctx.method().trim().toUpperCase(Locale.ROOT);
+        String p = ctx.path() == null || ctx.path().isEmpty() ? "/" : ctx.path();
+        String q = ctx.query() == null ? "" : ctx.query();
+        String route = m.isEmpty() ? p : (m + " " + p);
+        String rawTarget = q.isEmpty() ? p : (p + "?" + q);
+        String inspected = rawTarget + " " + lenientPercentDecode(rawTarget);
+        Decision first = inspectRequestInternal(m, p, inspected, ctx, false);
+        if (first.blocked()) {
+            return first;
+        }
+        String body = ctx.body() == null ? "" : ctx.body();
+        if (!body.isEmpty()) {
+            String clipped = body.length() > maxInspectBytes ? body.substring(0, maxInspectBytes) : body;
+            RequestContext bodyCtx = new RequestContext(m, p, q, ctx.headers(), clipped);
+            return inspectRequestInternal(m, p, clipped + " " + lenientPercentDecode(clipped), bodyCtx, true);
+        }
+        return new Decision(false, "ok", "", "");
+    }
+
+    public Decision inspectRequestInternal(
+        String method,
+        String route,
+        String payload,
+        RequestContext ctx,
+        boolean onlyBodyRules
+    ) {
         long startNs = System.nanoTime();
         try {
-            String fullRoute = (method == null ? "GET" : method.toUpperCase(Locale.ROOT)) + " " + (route == null ? "/" : route);
-            VirtualPatchRule vp = findMatchingVirtualPatch(route == null ? "/" : route);
-            if (vp != null) {
-                long latUs = Math.max(1L, (System.nanoTime() - startNs) / 1000L);
-                boolean block = !"monitor".equalsIgnoreCase(vp.mode().isEmpty() ? this.mode : vp.mode());
-                enqueueEvent("vpatch", vp.patchId(), fullRoute, block, latUs, "Virtual patch " + vp.patchId() + " matched");
-                return new Decision(block, "vpatch", "Virtual patch " + vp.patchId() + " matched " + fullRoute, "");
+            String cleanMethod = method == null ? "" : method.trim().toUpperCase(Locale.ROOT);
+            String cleanRoute = route == null ? "/" : route;
+            String fullRoute = cleanMethod.isEmpty() ? cleanRoute : (cleanMethod + " " + cleanRoute);
+
+            Decision vpBlocked = evaluateVirtualPatches(cleanRoute, fullRoute, ctx, onlyBodyRules, startNs);
+            if (vpBlocked != null) {
+                return vpBlocked;
             }
 
-            Decision staticDec = inspectHttpInput(payload);
+            String checked = payload == null ? "" : payload;
+            if (checked.length() > 2 * maxInspectBytes + 2) {
+                checked = checked.substring(0, 2 * maxInspectBytes + 2);
+            }
+            Decision staticDec = inspectHttpInput(checked);
             long latUs = Math.max(1L, (System.nanoTime() - startNs) / 1000L);
             if (!staticDec.blocked()) {
                 return staticDec;
             }
             boolean block = "block".equalsIgnoreCase(this.mode);
-            String snippet = redactSecrets(payload == null ? "" : payload);
+            String snippet = redactSecrets(checked);
             if (snippet.length() > 200) snippet = snippet.substring(0, 200);
             enqueueEvent(staticDec.category(), "dg_guard_" + staticDec.category(), fullRoute, block, latUs, snippet);
             return new Decision(block, staticDec.category(), staticDec.reason(), snippet);
@@ -263,11 +591,8 @@ public final class DoorgooseGuard implements AutoCloseable {
     }
 
     public int resolveVirtualPatchStatus(String route) {
-        VirtualPatchRule vp = findMatchingVirtualPatch(route == null ? "/" : route);
-        if (vp != null && vp.responseStatus() > 0) {
-            return vp.responseStatus();
-        }
-        return 403;
+        VirtualPatchRule vp = findMatchingVirtualPatch(route == null ? "/" : route, true);
+        return vp == null ? 403 : toRuleStatus(vp.responseStatus());
     }
 
     public static Decision inspectOutboundUrl(String rawUrl) {
@@ -381,16 +706,70 @@ public final class DoorgooseGuard implements AutoCloseable {
      * and activates its virtualPatches for immediate in-process enforcement.
      */
     public boolean applyPolicyBundle(byte[] payload, String signatureB64, String publicKeyB64) {
+        return applyVerifiedBundle(payload, signatureB64, publicKeyB64, "");
+    }
+
+    private boolean applyVerifiedBundle(
+        byte[] payload,
+        String signatureB64,
+        String publicKeyB64,
+        String newETag
+    ) {
         if (!verifyPolicyBundleSignature(payload, signatureB64, publicKeyB64)) {
             return false;
         }
         try {
             String json = new String(payload, StandardCharsets.UTF_8);
-            if (Pattern.compile("\"reversibleTokenization\"\\s*:\\s*true").matcher(json).find()) {
+            Object parsedObj = JsonReader.parse(json);
+            if (!(parsedObj instanceof Map<?, ?> doc)) {
                 return false;
             }
-            List<VirtualPatchRule> parsed = parseVirtualPatches(json);
-            this.virtualPatches = Collections.unmodifiableList(parsed);
+            Object aiObj = doc.get("aiMcpGuardrails");
+            if (aiObj instanceof Map<?, ?> aiMap && Boolean.TRUE.equals(aiMap.get("reversibleTokenization"))) {
+                return false;
+            }
+            int revision = asInt(doc.get("revision"), 0);
+            if (revision < 0) {
+                return false;
+            }
+            if (!workspaceId.isEmpty() && !workspaceId.equals(asString(doc.get("workspaceId")).trim())) {
+                return false;
+            }
+            List<VirtualPatchRule> rules = new ArrayList<>();
+            Object vpObj = doc.get("virtualPatches");
+            if (vpObj instanceof List<?> vpList) {
+                for (Object item : vpList) {
+                    if (!(item instanceof Map<?, ?> m)) continue;
+                    Object rawGlob = m.get("routeGlob");
+                    if (!(rawGlob instanceof String globStr) || globStr.trim().isEmpty()) continue;
+                    String patchId = m.get("patchId") instanceof String pid && !pid.isEmpty() ? pid : "dg_guard_vpatch";
+                    int status = toRuleStatus(asInt(m.get("responseStatus"), 403));
+                    rules.add(new VirtualPatchRule(
+                        patchId,
+                        asString(m.get("cve")),
+                        asString(m.get("linkedFindingId")),
+                        asString(m.get("service")),
+                        asString(m.get("method")).trim(),
+                        asString(m.get("mode")).trim().toLowerCase(Locale.ROOT),
+                        globStr.trim(),
+                        m.get("target") == null ? null : asString(m.get("target")).trim().toLowerCase(Locale.ROOT),
+                        asString(m.get("pattern")).trim(),
+                        status
+                    ));
+                }
+            }
+
+            synchronized (bundleLock) {
+                if (hasBundle && revision < bundleRevision) {
+                    return false;
+                }
+                this.virtualPatches = Collections.unmodifiableList(rules);
+                this.hasBundle = true;
+                this.bundleRevision = revision;
+                if (newETag != null && !newETag.isEmpty()) {
+                    this.bundleETag = newETag;
+                }
+            }
             return true;
         } catch (Exception ex) {
             return false;
@@ -426,114 +805,323 @@ public final class DoorgooseGuard implements AutoCloseable {
         flush();
     }
 
-    private VirtualPatchRule findMatchingVirtualPatch(String route) {
-        List<VirtualPatchRule> rules = this.virtualPatches;
-        if (rules.isEmpty()) return null;
-        String pathOnly = route;
+    private static String normalizePathOnly(String route) {
+        String pathOnly = route == null ? "" : route.trim();
         int sp = pathOnly.indexOf(' ');
         if (sp >= 0) pathOnly = pathOnly.substring(sp + 1).trim();
         int q = pathOnly.indexOf('?');
         if (q >= 0) pathOnly = pathOnly.substring(0, q);
+        return pathOnly;
+    }
+
+    private Decision evaluateVirtualPatches(
+        String route,
+        String fullRoute,
+        RequestContext ctx,
+        boolean onlyBodyRules,
+        long startNs
+    ) {
+        List<VirtualPatchRule> rules = this.virtualPatches;
+        if (rules.isEmpty()) return null;
+
+        String routeMethod = ctx != null && ctx.method() != null ? ctx.method().trim() : "";
+        String routePath = ctx != null && ctx.path() != null && !ctx.path().isEmpty()
+            ? normalizePathOnly(ctx.path())
+            : normalizePathOnly(route);
+        if (routeMethod.isEmpty() && route != null) {
+            int sp = route.indexOf(' ');
+            if (sp >= 0) routeMethod = route.substring(0, sp).trim();
+        }
+        String routeQuery = ctx != null && ctx.query() != null ? ctx.query() : "";
+        String routeHeaders = ctx != null && ctx.headers() != null ? ctx.headers() : "";
+        String routeBody = ctx != null && ctx.body() != null ? ctx.body() : "";
+
         for (VirtualPatchRule rule : rules) {
+            if (rule.routeGlob() == null || rule.routeGlob().trim().isEmpty()) {
+                continue;
+            }
             if (rule.service() != null && !rule.service().isEmpty() && !"*".equals(rule.service()) && !rule.service().equals(this.service)) {
                 continue;
             }
-            if (matchesGlob(rule.routeGlob(), pathOnly)) {
-                return rule;
+            String ruleMethod = rule.method() == null ? "" : rule.method().trim();
+            if (!ruleMethod.isEmpty() && !"*".equals(ruleMethod)
+                && (routeMethod.isEmpty() || !ruleMethod.equalsIgnoreCase(routeMethod))) {
+                continue;
+            }
+            String rulePattern = rule.pattern() == null ? "" : rule.pattern().trim();
+            String target = rule.target() == null ? "path" : rule.target().trim().toLowerCase(Locale.ROOT);
+            if (onlyBodyRules && (rulePattern.isEmpty() || !"body".equals(target))) {
+                continue;
+            }
+            if (!matchesGlob(rule.routeGlob(), routePath)) {
+                continue;
+            }
+            if (!rulePattern.isEmpty()) {
+                if (!isSafeWildcardValue(rulePattern, MAX_RULE_PATTERN_LENGTH)) {
+                    continue;
+                }
+                String surface = "";
+                switch (target) {
+                    case "path" -> surface = routePath + "\n" + lenientPercentDecode(routePath);
+                    case "query" -> {
+                        if (!routeQuery.isEmpty()) {
+                            surface = routeQuery + "\n" + lenientPercentDecode(routeQuery);
+                        }
+                    }
+                    case "header" -> surface = routeHeaders;
+                    case "body" -> {
+                        if (!routeBody.isEmpty()) {
+                            surface = routeBody + "\n" + lenientPercentDecode(routeBody);
+                        }
+                    }
+                    default -> surface = "";
+                }
+                if (surface.isEmpty() || !matchSafeWildcard(rulePattern, surface, false)) {
+                    continue;
+                }
+            }
+
+            long latUs = Math.max(1L, (System.nanoTime() - startNs) / 1000L);
+            boolean block = "block".equalsIgnoreCase(rule.mode() == null ? "" : rule.mode().trim());
+            int status = toRuleStatus(rule.responseStatus());
+            enqueueEvent("vpatch", rule.patchId(), fullRoute, block, latUs, "Virtual patch " + rule.patchId() + " matched");
+            if (block) {
+                return new Decision(
+                    true,
+                    "vpatch",
+                    "Virtual patch " + rule.patchId() + " matched " + fullRoute,
+                    "",
+                    rule.patchId(),
+                    status
+                );
             }
         }
         return null;
     }
 
-    private static boolean matchesGlob(String glob, String path) {
-        if (glob == null || glob.isBlank()) return false;
-        StringBuilder regex = new StringBuilder("(?i)^");
-        for (int i = 0; i < glob.length(); i++) {
-            char ch = glob.charAt(i);
-            if (ch == '*') {
-                regex.append(".*");
-            } else {
-                regex.append(Pattern.quote(String.valueOf(ch)));
-            }
-        }
-        regex.append('$');
-        return Pattern.compile(regex.toString()).matcher(path).matches();
-    }
-
-    private static List<VirtualPatchRule> parseVirtualPatches(String json) {
-        int idx = json.indexOf("\"virtualPatches\"");
-        if (idx < 0) return Collections.emptyList();
-        int arrStart = json.indexOf('[', idx);
-        int arrEnd = findMatchingBracket(json, arrStart, '[', ']');
-        if (arrStart < 0 || arrEnd < 0) return Collections.emptyList();
-        String arrBody = json.substring(arrStart + 1, arrEnd);
-        List<VirtualPatchRule> out = new ArrayList<>();
-        int pos = 0;
-        while (pos < arrBody.length()) {
-            int objStart = arrBody.indexOf('{', pos);
-            if (objStart < 0) break;
-            int objEnd = findMatchingBracket(arrBody, objStart, '{', '}');
-            if (objEnd < 0) break;
-            String obj = arrBody.substring(objStart, objEnd + 1);
-            String routeGlob = extractJsonString(obj, "routeGlob");
-            if (!routeGlob.isEmpty()) {
-                out.add(new VirtualPatchRule(
-                    extractJsonString(obj, "patchId"),
-                    extractJsonString(obj, "cve"),
-                    extractJsonString(obj, "linkedFindingId"),
-                    extractJsonString(obj, "service"),
-                    extractJsonString(obj, "mode"),
-                    routeGlob,
-                    extractJsonInt(obj, "responseStatus", 403)
-                ));
-            }
-            pos = objEnd + 1;
-        }
-        return out;
-    }
-
-    private static int findMatchingBracket(String s, int openIdx, char open, char close) {
-        if (openIdx < 0 || openIdx >= s.length() || s.charAt(openIdx) != open) return -1;
-        int depth = 0;
-        boolean inStr = false;
-        boolean esc = false;
-        for (int i = openIdx; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (inStr) {
-                if (esc) {
-                    esc = false;
-                } else if (c == '\\') {
-                    esc = true;
-                } else if (c == '"') {
-                    inStr = false;
-                }
+    private VirtualPatchRule findMatchingVirtualPatch(String route, boolean blockingOnly) {
+        List<VirtualPatchRule> rules = this.virtualPatches;
+        if (rules.isEmpty()) return null;
+        String pathOnly = normalizePathOnly(route);
+        for (VirtualPatchRule rule : rules) {
+            if (rule.service() != null && !rule.service().isEmpty() && !"*".equals(rule.service()) && !rule.service().equals(this.service)) {
                 continue;
             }
-            if (c == '"') {
-                inStr = true;
-            } else if (c == open) {
-                depth++;
-            } else if (c == close) {
-                depth--;
-                if (depth == 0) return i;
+            if (!matchesGlob(rule.routeGlob(), pathOnly)) {
+                continue;
+            }
+            if (blockingOnly && !"block".equalsIgnoreCase(rule.mode() == null ? "" : rule.mode().trim())) {
+                continue;
+            }
+            return rule;
+        }
+        return null;
+    }
+
+    private static boolean isSafeWildcardValue(String value, int maxLen) {
+        if (value == null || value.length() > maxLen || value.contains("**")) {
+            return false;
+        }
+        int wildcards = 0;
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch < 0x20 || ch == 0x7f) {
+                return false;
+            }
+            if (ch == '*') {
+                wildcards++;
+                if (wildcards > MAX_RULE_WILDCARDS) {
+                    return false;
+                }
+            } else if ("(){}[\\]+?|^$".indexOf(ch) >= 0) {
+                return false;
             }
         }
-        return -1;
+        return true;
     }
 
-    private static String extractJsonString(String obj, String field) {
-        Matcher m = Pattern.compile("\"" + Pattern.quote(field) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"").matcher(obj);
-        if (!m.find()) return "";
-        return m.group(1).replace("\\\"", "\"").replace("\\\\", "\\");
+    private static boolean matchSafeWildcard(String pattern, String input, boolean anchored) {
+        String pat = pattern == null ? "" : pattern.trim().toLowerCase(Locale.ROOT);
+        if (pat.isEmpty()) return true;
+        int maxLen = anchored ? MAX_RULE_PATH_LENGTH : MAX_RULE_PATTERN_LENGTH;
+        if (!isSafeWildcardValue(pat, maxLen)) return false;
+        String text = input == null ? "" : input.toLowerCase(Locale.ROOT);
+        String[] parts = pat.split("\\*", -1);
+        if (parts.length == 1) {
+            return anchored ? text.equals(pat) : text.contains(pat);
+        }
+        int pos = 0;
+        int last = parts.length - 1;
+        for (int i = 0; i < parts.length; i++) {
+            String part = parts[i];
+            if (part.isEmpty()) continue;
+            if (anchored && i == 0) {
+                if (!text.startsWith(part)) return false;
+                pos = part.length();
+            } else if (anchored && i == last) {
+                return text.length() >= pos + part.length() && text.endsWith(part);
+            } else {
+                int idx = text.indexOf(part, pos);
+                if (idx < 0) return false;
+                pos = idx + part.length();
+            }
+        }
+        return true;
     }
 
-    private static int extractJsonInt(String obj, String field, int fallback) {
-        Matcher m = Pattern.compile("\"" + Pattern.quote(field) + "\"\\s*:\\s*(\\d+)").matcher(obj);
-        if (!m.find()) return fallback;
-        try {
-            return Integer.parseInt(m.group(1));
-        } catch (NumberFormatException ex) {
-            return fallback;
+    private static boolean matchesGlob(String glob, String path) {
+        if (glob == null || glob.trim().isEmpty()) return false;
+        return matchSafeWildcard(glob.trim(), normalizePathOnly(path), true);
+    }
+
+    private static String asString(Object v) {
+        return v instanceof String s ? s : "";
+    }
+
+    private static int asInt(Object v, int fallback) {
+        if (v instanceof Number n) return n.intValue();
+        return fallback;
+    }
+
+    /** Minimal zero-dependency JSON parser for PolicyBundle and feed responses. */
+    static final class JsonReader {
+        private final String s;
+        private int pos;
+
+        private JsonReader(String s) {
+            this.s = s;
+        }
+
+        static Object parse(String json) {
+            if (json == null) throw new IllegalArgumentException("null json");
+            JsonReader r = new JsonReader(json);
+            Object val = r.readValue();
+            r.skipWs();
+            if (r.pos != r.s.length()) throw new IllegalArgumentException("trailing json");
+            return val;
+        }
+
+        private void skipWs() {
+            while (pos < s.length()) {
+                char c = s.charAt(pos);
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') pos++;
+                else break;
+            }
+        }
+
+        private Object readValue() {
+            skipWs();
+            if (pos >= s.length()) throw new IllegalArgumentException("unexpected eof");
+            char c = s.charAt(pos);
+            return switch (c) {
+                case '{' -> readObject();
+                case '[' -> readArray();
+                case '"' -> readString();
+                case 't' -> readLiteral("true", Boolean.TRUE);
+                case 'f' -> readLiteral("false", Boolean.FALSE);
+                case 'n' -> readLiteral("null", null);
+                default -> readNumber();
+            };
+        }
+
+        private Object readLiteral(String lit, Object val) {
+            if (!s.startsWith(lit, pos)) throw new IllegalArgumentException("invalid literal");
+            pos += lit.length();
+            return val;
+        }
+
+        private Map<String, Object> readObject() {
+            pos++; // '{'
+            Map<String, Object> map = new LinkedHashMap<>();
+            skipWs();
+            if (pos < s.length() && s.charAt(pos) == '}') {
+                pos++;
+                return map;
+            }
+            while (true) {
+                skipWs();
+                if (pos >= s.length() || s.charAt(pos) != '"') throw new IllegalArgumentException("expected key");
+                String key = readString();
+                skipWs();
+                if (pos >= s.length() || s.charAt(pos) != ':') throw new IllegalArgumentException("expected :");
+                pos++;
+                Object val = readValue();
+                map.put(key, val);
+                skipWs();
+                if (pos >= s.length()) throw new IllegalArgumentException("unclosed object");
+                char sep = s.charAt(pos++);
+                if (sep == '}') return map;
+                if (sep != ',') throw new IllegalArgumentException("expected , or }");
+            }
+        }
+
+        private List<Object> readArray() {
+            pos++; // '['
+            List<Object> list = new ArrayList<>();
+            skipWs();
+            if (pos < s.length() && s.charAt(pos) == ']') {
+                pos++;
+                return list;
+            }
+            while (true) {
+                list.add(readValue());
+                skipWs();
+                if (pos >= s.length()) throw new IllegalArgumentException("unclosed array");
+                char sep = s.charAt(pos++);
+                if (sep == ']') return list;
+                if (sep != ',') throw new IllegalArgumentException("expected , or ]");
+            }
+        }
+
+        private String readString() {
+            pos++; // '"'
+            StringBuilder sb = new StringBuilder();
+            while (pos < s.length()) {
+                char c = s.charAt(pos++);
+                if (c == '"') return sb.toString();
+                if (c == '\\') {
+                    if (pos >= s.length()) throw new IllegalArgumentException("bad escape");
+                    char e = s.charAt(pos++);
+                    switch (e) {
+                        case '"', '\\', '/' -> sb.append(e);
+                        case 'b' -> sb.append('\b');
+                        case 'f' -> sb.append('\f');
+                        case 'n' -> sb.append('\n');
+                        case 'r' -> sb.append('\r');
+                        case 't' -> sb.append('\t');
+                        case 'u' -> {
+                            if (pos + 4 > s.length()) throw new IllegalArgumentException("bad unicode escape");
+                            sb.append((char) Integer.parseInt(s.substring(pos, pos + 4), 16));
+                            pos += 4;
+                        }
+                        default -> throw new IllegalArgumentException("unknown escape: " + e);
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            throw new IllegalArgumentException("unclosed string");
+        }
+
+        private Number readNumber() {
+            int start = pos;
+            if (s.charAt(pos) == '-') pos++;
+            while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+            boolean isFloat = false;
+            if (pos < s.length() && s.charAt(pos) == '.') {
+                isFloat = true;
+                pos++;
+                while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+            }
+            if (pos < s.length() && (s.charAt(pos) == 'e' || s.charAt(pos) == 'E')) {
+                isFloat = true;
+                pos++;
+                if (pos < s.length() && (s.charAt(pos) == '+' || s.charAt(pos) == '-')) pos++;
+                while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+            }
+            String num = s.substring(start, pos);
+            if (isFloat) return Double.parseDouble(num);
+            return Long.parseLong(num);
         }
     }
 

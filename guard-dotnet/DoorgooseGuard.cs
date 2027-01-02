@@ -1,6 +1,7 @@
 // Doorgoose Guard SDK for .NET 8+ / ASP.NET Core (Apache-2.0)
 // Sub-millisecond fail-open in-app RASP (SQLi, Path Traversal, XSS, SSRF with DNS resolution, CmdI),
-// Ed25519 PolicyBundle verification + virtual patches (vpatch), AI/LLM prompt-injection & PII redaction,
+// Ed25519 PolicyBundle verification + workspace protection rules (with GET /api/v1/guard/bundle
+// polling, ETag/If-None-Match, configured public key only), AI/LLM prompt-injection & PII redaction,
 // MCP tool allowlists, Channel<T>-batched async telemetry + 60s heartbeats, and fail-open circuit breaker.
 
 using System.Diagnostics;
@@ -22,15 +23,22 @@ public sealed class GuardOptions
 
     public string Service { get; set; } = "dotnet-service";
     public string Key { get; set; } = Environment.GetEnvironmentVariable("DOORGOOSE_GUARD_KEY") ?? string.Empty;
+    public string PublicKey { get; set; } = Environment.GetEnvironmentVariable("DOORGOOSE_GUARD_PUBLIC_KEY") ?? string.Empty;
+    public string WorkspaceId { get; set; } = string.Empty; // blank means no workspace check
     public string Endpoint { get; set; } = DefaultEndpoint;
     public string Mode { get; set; } = "block"; // "block" | "monitor"
     public HashSet<string> AllowedMcpTools { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public TimeSpan HttpTimeout { get; set; } = TimeSpan.FromSeconds(2);
     public TimeSpan FlushInterval { get; set; } = TimeSpan.FromSeconds(15);
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(60);
+    public TimeSpan BundleRefreshInterval { get; set; } = TimeSpan.FromSeconds(60);
+    public TimeSpan BundleTimeout { get; set; } = TimeSpan.FromSeconds(5);
+    public TimeSpan BundleJitterMax { get; set; } = TimeSpan.FromSeconds(5);
+    public int MaxInspectBytes { get; set; } = 16384;
     public TimeSpan CircuitBreakerCooldown { get; set; } = TimeSpan.FromSeconds(60);
     public Func<string, IPAddress[]>? DnsResolver { get; set; }
     public Func<string, CancellationToken, Task<int>>? TelemetrySender { get; set; }
+    public Func<string, string, string, CancellationToken, Task<(int StatusCode, string? ETag, byte[] Body)>>? BundleFetcher { get; set; }
 }
 
 public sealed record GuardDecision(
@@ -49,7 +57,10 @@ public sealed record VirtualPatchRule(
     [property: JsonPropertyName("service")] string? Service,
     [property: JsonPropertyName("mode")] string? Mode,
     [property: JsonPropertyName("routeGlob")] string RouteGlob,
-    [property: JsonPropertyName("responseStatus")] int ResponseStatus = 403
+    [property: JsonPropertyName("responseStatus")] int ResponseStatus = 403,
+    [property: JsonPropertyName("method")] string? Method = null,
+    [property: JsonPropertyName("target")] string? Target = null,
+    [property: JsonPropertyName("pattern")] string? Pattern = null
 );
 
 public sealed record AiMcpPolicy(
@@ -90,6 +101,8 @@ public sealed class GuardHttpContext
     public string Method { get; set; } = "GET";
     public string Path { get; set; } = "/";
     public string QueryString { get; set; } = string.Empty;
+    public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public string Body { get; set; } = string.Empty;
     public int StatusCode { get; set; } = 200;
     public Dictionary<string, string> ResponseHeaders { get; } = new(StringComparer.OrdinalIgnoreCase);
     public string ResponseBody { get; set; } = string.Empty;
@@ -100,6 +113,7 @@ public sealed class GuardHttpContext
 /// </summary>
 public sealed class DoorgooseGuardMiddleware
 {
+    private const int MaxBodyContentLength = 65536;
     private readonly DoorgooseGuard _guard;
     private readonly Func<GuardHttpContext, Task> _next;
 
@@ -109,16 +123,42 @@ public sealed class DoorgooseGuardMiddleware
         _next = next;
     }
 
+    private static bool IsInspectableBodyContentType(string ct)
+    {
+        var lower = ct.ToLowerInvariant();
+        return lower.Contains("application/json", StringComparison.Ordinal)
+            || lower.Contains("application/x-www-form-urlencoded", StringComparison.Ordinal)
+            || lower.Contains("text/plain", StringComparison.Ordinal);
+    }
+
     public async Task InvokeAsync(GuardHttpContext context)
     {
         GuardDecision? blocked = null;
         try
         {
-            var rawTarget = string.IsNullOrEmpty(context.QueryString)
+            var method = (context.Method ?? "GET").Trim().ToUpperInvariant();
+            var cleanQuery = (context.QueryString ?? string.Empty).TrimStart('?');
+            var rawTarget = string.IsNullOrEmpty(cleanQuery)
                 ? context.Path
-                : $"{context.Path}?{context.QueryString.TrimStart('?')}";
+                : $"{context.Path}?{cleanQuery}";
             var decoded = DoorgooseGuard.LenientPercentDecode(rawTarget);
-            var dec = _guard.InspectRequest(context.Method, context.Path, $"{rawTarget} {decoded}");
+            var headersText = context.Headers.Count > 0
+                ? string.Join('\n', context.Headers.Select(kv => $"{kv.Key}: {kv.Value}"))
+                : string.Empty;
+            var dec = _guard.InspectRequest(method, context.Path, $"{rawTarget} {decoded}", cleanQuery, headersText, null, false);
+            if (dec.Allowed
+                && (method == "POST" || method == "PUT" || method == "PATCH")
+                && !string.IsNullOrEmpty(context.Body)
+                && context.Headers.TryGetValue("Content-Type", out var ct)
+                && IsInspectableBodyContentType(ct)
+                && (context.Headers.TryGetValue("Content-Length", out var clStr) && long.TryParse(clStr, out var cl)
+                    ? cl <= MaxBodyContentLength
+                    : context.Body.Length <= MaxBodyContentLength))
+            {
+                var maxBytes = _guard.MaxInspectBytes;
+                var bodySnippet = context.Body.Length > maxBytes ? context.Body[..maxBytes] : context.Body;
+                dec = _guard.InspectRequest(method, context.Path, $"{bodySnippet} {DoorgooseGuard.LenientPercentDecode(bodySnippet)}", cleanQuery, headersText, bodySnippet, true);
+            }
             if (!dec.Allowed)
             {
                 blocked = dec;
@@ -131,7 +171,7 @@ public sealed class DoorgooseGuardMiddleware
 
         if (blocked is not null)
         {
-            context.StatusCode = blocked.ResponseStatus > 0 ? blocked.ResponseStatus : 403;
+            context.StatusCode = DoorgooseGuard.ToRuleStatus(blocked.ResponseStatus);
             context.ResponseHeaders["Content-Type"] = "application/json";
             context.ResponseBody = JsonSerializer.Serialize(new
             {
@@ -264,6 +304,10 @@ internal static class Ed25519Verifier
 public sealed class DoorgooseGuard : IDisposable
 {
     private const int CircuitBreakerThreshold = 3;
+    private const int MaxRulePatternLength = 128;
+    private const int MaxRulePathLength = 200;
+    private const int MaxRuleWildcards = 4;
+    private const int MaxBundleResponseBytes = 4 * 1024 * 1024;
 
     private static readonly Regex SqliRegex = new(
         @"(\bunion\s+(?:all\s+)?select\b|\bor\s+1\s*=\s*1\b|;\s*drop\s+table\b|'\s*or\s*'1'\s*=\s*'1)",
@@ -276,12 +320,12 @@ public sealed class DoorgooseGuard : IDisposable
         TimeSpan.FromMilliseconds(50)
     );
     private static readonly Regex XssRegex = new(
-        @"(<\s*script\b|javascript:|onerror\s*=|onload\s*=)",
+        @"(<\s*script\b[^<>]*>|(?:^|[\s""'=?:])javascript:\s*[a-z_$]|<\s*(?:img|svg|iframe|body|details)\b[^<>]*\bon(?:error|load|focus|toggle|mouseover)\s*=)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         TimeSpan.FromMilliseconds(50)
     );
     private static readonly Regex CmdInjRegex = new(
-        @"(;\s*(cat|sh|bash|curl|wget)\b|\$\([^)]+\)|`[^`]+`)",
+        @"(;\s*(cat|sh|bash|curl|wget)\b|\$\([^)\n]{1,80}\)|`[^`\n]{1,80}`)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         TimeSpan.FromMilliseconds(50)
     );
@@ -293,8 +337,6 @@ public sealed class DoorgooseGuard : IDisposable
     private static readonly Regex AwsKeyRegex = new(@"AKIA[0-9A-Z]{16}", RegexOptions.Compiled);
     private static readonly Regex StripeKeyRegex = new(@"sk_(live|test)_[A-Za-z0-9]{16,}", RegexOptions.Compiled);
 
-    // The first use of a compiled pattern can take longer than its 50 ms limit, which would let that
-    // request through unchecked. Using each one once here means the first real request is checked.
     static DoorgooseGuard()
     {
         foreach (var (pattern, sample) in new[]
@@ -317,20 +359,34 @@ public sealed class DoorgooseGuard : IDisposable
     private readonly Channel<GuardTelemetryEvent> _channel;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task? _workerTask;
+    private readonly object _bundleLock = new();
+    private readonly string _configuredPublicKey;
+    private string _bundleETag = string.Empty;
+    private bool _hasBundle;
+    private int _bundleRevision;
     private volatile List<VirtualPatchRule> _virtualPatches = new();
     private int _consecutiveFailures;
     private long _circuitOpenUntilTicks;
     private int _disposed;
+    private int _warnedNoPublicKey;
 
     public string Service => _options.Service;
+
+    public int MaxInspectBytes => Math.Max(512, _options.MaxInspectBytes);
+
+    /// <summary>A rule status is used only from 400 to 599. Any other value becomes 403.</summary>
+    internal static int ToRuleStatus(int status) => status >= 400 && status <= 599 ? status : 403;
 
     public bool IsCircuitOpen => DateTimeOffset.UtcNow.UtcTicks < Volatile.Read(ref _circuitOpenUntilTicks);
 
     public DoorgooseGuard(GuardOptions? options = null, HttpClient? httpClient = null)
     {
         _options = options ?? new GuardOptions();
+        _configuredPublicKey = (_options.PublicKey ?? string.Empty).Trim();
         _ownsHttp = httpClient is null;
-        _http = httpClient ?? new HttpClient { Timeout = _options.HttpTimeout };
+        var baseTimeout = _options.BundleTimeout > _options.HttpTimeout ? _options.BundleTimeout : _options.HttpTimeout;
+        // Redirects are not followed, so the key header never goes to another host.
+        _http = httpClient ?? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = baseTimeout };
         _channel = Channel.CreateBounded<GuardTelemetryEvent>(new BoundedChannelOptions(500)
         {
             FullMode = BoundedChannelFullMode.DropOldest,
@@ -342,6 +398,150 @@ public sealed class DoorgooseGuard : IDisposable
         {
             _workerTask = Task.Run(() => RunTelemetryLoopAsync(_cts.Token));
         }
+    }
+
+    private bool ShouldPollBundle()
+    {
+        if (string.IsNullOrWhiteSpace(_options.Key) || _options.BundleRefreshInterval <= TimeSpan.Zero)
+        {
+            return false;
+        }
+        if (_options.TelemetrySender is not null
+            && _options.BundleFetcher is null
+            && string.Equals(_options.Endpoint.Trim().TrimEnd('/'), GuardOptions.DefaultEndpoint, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    public static string BundleUrlFromEndpoint(string endpoint)
+    {
+        var clean = string.IsNullOrWhiteSpace(endpoint) ? GuardOptions.DefaultEndpoint : endpoint.Trim().TrimEnd('/');
+        if (clean.EndsWith("/api/v1/guard/ingest", StringComparison.Ordinal))
+        {
+            return clean[..^"/api/v1/guard/ingest".Length] + "/api/v1/guard/bundle";
+        }
+        if (clean.EndsWith("/api/v1/guard/bundle", StringComparison.Ordinal))
+        {
+            return clean;
+        }
+        return clean + "/api/v1/guard/bundle";
+    }
+
+    public async Task<bool> RefreshBundleAsync(CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(_options.Key))
+        {
+            return false;
+        }
+        if (string.IsNullOrEmpty(_configuredPublicKey))
+        {
+            if (System.Threading.Interlocked.Exchange(ref _warnedNoPublicKey, 1) == 0)
+            {
+                Console.Error.WriteLine("[doorgoose-guard] no public key configured, so signed rule sets from the server are not applied");
+            }
+            return false;
+        }
+        var url = BundleUrlFromEndpoint(_options.Endpoint);
+        string etag;
+        lock (_bundleLock)
+        {
+            etag = _bundleETag;
+        }
+
+        var timeout = _options.BundleTimeout > TimeSpan.Zero ? _options.BundleTimeout : TimeSpan.FromSeconds(5);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        linkedCts.CancelAfter(timeout);
+
+        try
+        {
+            int statusCode;
+            string? respEtag = null;
+            byte[] rawBody;
+
+            if (_options.BundleFetcher is not null)
+            {
+                (statusCode, respEtag, rawBody) = await _options.BundleFetcher(url, _options.Key, etag, linkedCts.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.TryAddWithoutValidation("X-Doorgoose-Guard-Key", _options.Key);
+                if (!string.IsNullOrEmpty(etag))
+                {
+                    req.Headers.TryAddWithoutValidation("If-None-Match", etag);
+                }
+                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, linkedCts.Token).ConfigureAwait(false);
+                statusCode = (int)resp.StatusCode;
+                if (resp.Headers.ETag is not null)
+                {
+                    respEtag = resp.Headers.ETag.ToString();
+                }
+                else if (resp.Headers.TryGetValues("ETag", out var etagVals))
+                {
+                    respEtag = etagVals.FirstOrDefault();
+                }
+                rawBody = statusCode == 200
+                    ? await ReadBodyUpToAsync(resp.Content, MaxBundleResponseBytes, linkedCts.Token).ConfigureAwait(false) ?? Array.Empty<byte>()
+                    : Array.Empty<byte>();
+            }
+
+            if (statusCode == 304)
+            {
+                return true;
+            }
+            if (statusCode != 200 || rawBody.Length == 0 || rawBody.Length > MaxBundleResponseBytes)
+            {
+                return false;
+            }
+
+            using var doc = JsonDocument.Parse(rawBody);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+            var payloadB64 = doc.RootElement.TryGetProperty("payload", out var pEl) && pEl.ValueKind == JsonValueKind.String
+                ? (pEl.GetString() ?? string.Empty).Trim()
+                : string.Empty;
+            var sigB64 = doc.RootElement.TryGetProperty("signature", out var sEl) && sEl.ValueKind == JsonValueKind.String
+                ? (sEl.GetString() ?? string.Empty).Trim()
+                : string.Empty;
+
+            if (string.IsNullOrEmpty(payloadB64) || string.IsNullOrEmpty(sigB64))
+            {
+                return false;
+            }
+            var payloadBytes = Convert.FromBase64String(payloadB64);
+            if (payloadBytes.Length == 0)
+            {
+                return false;
+            }
+
+            return ApplyVerifiedBundle(payloadBytes, sigB64, _configuredPublicKey, respEtag?.Trim() ?? string.Empty);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Reads a response body in pieces. Returns null when it is longer than maxBytes.</summary>
+    private static async Task<byte[]?> ReadBodyUpToAsync(HttpContent content, int maxBytes, CancellationToken ct)
+    {
+        await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var buffer = new System.IO.MemoryStream();
+        var chunk = new byte[8192];
+        int read;
+        while ((read = await stream.ReadAsync(chunk.AsMemory(0, chunk.Length), ct).ConfigureAwait(false)) > 0)
+        {
+            if (buffer.Length + read > maxBytes)
+            {
+                return null;
+            }
+            buffer.Write(chunk, 0, read);
+        }
+        return buffer.ToArray();
     }
 
     public static bool VerifyPolicyBundleSignature(ReadOnlySpan<byte> payloadBytes, string signatureB64, string publicKeyB64)
@@ -360,18 +560,97 @@ public sealed class DoorgooseGuard : IDisposable
 
     public bool ApplyPolicyBundle(ReadOnlySpan<byte> payloadBytes, string signatureB64, string publicKeyB64)
     {
+        return ApplyVerifiedBundle(payloadBytes, signatureB64, publicKeyB64, newETag: string.Empty);
+    }
+
+    private bool ApplyVerifiedBundle(
+        ReadOnlySpan<byte> payloadBytes,
+        string signatureB64,
+        string publicKeyB64,
+        string newETag)
+    {
         if (!VerifyPolicyBundleSignature(payloadBytes, signatureB64, publicKeyB64))
         {
             return false;
         }
         try
         {
-            var bundle = JsonSerializer.Deserialize<PolicyBundle>(payloadBytes);
-            if (bundle is null) return false;
-            if (bundle.AiMcpGuardrails?.ReversibleTokenization == true) return false;
-            _virtualPatches = bundle.VirtualPatches is { Count: > 0 }
-                ? new List<VirtualPatchRule>(bundle.VirtualPatches)
-                : new List<VirtualPatchRule>();
+            using var doc = JsonDocument.Parse(payloadBytes.ToArray());
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+            if (doc.RootElement.TryGetProperty("aiMcpGuardrails", out var aiEl)
+                && aiEl.ValueKind == JsonValueKind.Object
+                && aiEl.TryGetProperty("reversibleTokenization", out var rtEl)
+                && rtEl.ValueKind == JsonValueKind.True)
+            {
+                return false;
+            }
+
+            var revision = 0;
+            if (doc.RootElement.TryGetProperty("revision", out var revEl) && revEl.ValueKind == JsonValueKind.Number)
+            {
+                revision = revEl.GetInt32();
+            }
+            if (revision < 0)
+            {
+                return false;
+            }
+
+            var workspaceId = (GetOptionalString(doc.RootElement, "workspaceId") ?? string.Empty).Trim();
+            var expectedWorkspace = (_options.WorkspaceId ?? string.Empty).Trim();
+            if (expectedWorkspace.Length > 0 && !string.Equals(workspaceId, expectedWorkspace, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            var rules = new List<VirtualPatchRule>();
+            if (doc.RootElement.TryGetProperty("virtualPatches", out var vpEl) && vpEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in vpEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+                    if (!item.TryGetProperty("routeGlob", out var globEl) || globEl.ValueKind != JsonValueKind.String) continue;
+                    var routeGlob = (globEl.GetString() ?? string.Empty).Trim();
+                    if (routeGlob.Length == 0) continue;
+
+                    var patchId = item.TryGetProperty("patchId", out var pidEl) && pidEl.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(pidEl.GetString())
+                        ? pidEl.GetString()!
+                        : "dg_guard_vpatch";
+                    var status = item.TryGetProperty("responseStatus", out var stEl) && stEl.ValueKind == JsonValueKind.Number
+                        ? stEl.GetInt32()
+                        : 403;
+                    status = ToRuleStatus(status);
+
+                    rules.Add(new VirtualPatchRule(
+                        PatchId: patchId,
+                        Cve: GetOptionalString(item, "cve"),
+                        LinkedFindingId: GetOptionalString(item, "linkedFindingId"),
+                        Service: GetOptionalString(item, "service"),
+                        Mode: GetOptionalString(item, "mode")?.Trim().ToLowerInvariant(),
+                        RouteGlob: routeGlob,
+                        ResponseStatus: status,
+                        Method: GetOptionalString(item, "method")?.Trim(),
+                        Target: GetOptionalString(item, "target")?.Trim().ToLowerInvariant(),
+                        Pattern: GetOptionalString(item, "pattern")?.Trim()
+                    ));
+                }
+            }
+
+            lock (_bundleLock)
+            {
+                if (_hasBundle && revision < _bundleRevision)
+                {
+                    return false;
+                }
+                _virtualPatches = rules;
+                _hasBundle = true;
+                _bundleRevision = revision;
+                if (!string.IsNullOrEmpty(newETag))
+                {
+                    _bundleETag = newETag;
+                }
+            }
             return true;
         }
         catch
@@ -380,41 +659,52 @@ public sealed class DoorgooseGuard : IDisposable
         }
     }
 
-    public GuardDecision InspectRequest(string method, string route, string payload)
+    private static string? GetOptionalString(JsonElement obj, string prop)
+    {
+        return obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.String ? el.GetString() : null;
+    }
+
+    public GuardDecision InspectRequest(
+        string method,
+        string route,
+        string payload,
+        string? query = null,
+        string? headers = null,
+        string? body = null,
+        bool onlyBodyRules = false)
     {
         var sw = Stopwatch.StartNew();
         try
         {
-            var fullRoute = $"{method.ToUpperInvariant()} {route}";
+            var cleanMethod = (method ?? string.Empty).Trim().ToUpperInvariant();
+            var cleanRoute = route ?? "/";
+            var fullRoute = string.IsNullOrEmpty(cleanMethod) ? cleanRoute : $"{cleanMethod} {cleanRoute}";
 
-            var vp = FindMatchingVirtualPatch(route);
-            if (vp is not null)
+            var effectiveQuery = query;
+            if (effectiveQuery is null)
             {
-                sw.Stop();
-                var vpLatencyUs = Math.Max(1, (long)(sw.Elapsed.TotalMilliseconds * 1000.0));
-                var vpMode = string.IsNullOrWhiteSpace(vp.Mode) ? _options.Mode : vp.Mode;
-                var vpBlock = string.Equals(vpMode, "block", StringComparison.OrdinalIgnoreCase);
-                var status = vp.ResponseStatus > 0 ? vp.ResponseStatus : 403;
-                var snippet = $"vpatch {vp.PatchId}";
-                EnqueueTelemetry(new GuardTelemetryEvent(
-                    Service: _options.Service,
-                    SdkRuntime: "guard-dotnet",
-                    Mode: "rasp",
-                    Category: "vpatch",
-                    SymbolOrRoute: fullRoute,
-                    SinkTaintHits: 1,
-                    SymbolExecutions: 1,
-                    Blocked: vpBlock,
-                    EvalLatencyUs: (int)vpLatencyUs,
-                    RedactedSnippet: snippet,
-                    RuleId: vp.PatchId,
-                    FindingId: vp.LinkedFindingId
-                ));
-                return new GuardDecision(!vpBlock, "vpatch", snippet, vpLatencyUs, vp.PatchId, status);
+                var qIdx = cleanRoute.IndexOf('?');
+                effectiveQuery = qIdx >= 0 ? cleanRoute[(qIdx + 1)..] : string.Empty;
+            }
+
+            var vpBlocked = EvaluateVirtualPatches(
+                cleanMethod,
+                cleanRoute,
+                fullRoute,
+                effectiveQuery,
+                headers ?? string.Empty,
+                body ?? string.Empty,
+                onlyBodyRules,
+                sw);
+            if (vpBlocked is not null)
+            {
+                return vpBlocked;
             }
 
             var decoded = LenientPercentDecode(payload);
             var inspected = $"{payload} {decoded}";
+            // Checked text is capped so one request cannot make the scan run long.
+            if (inspected.Length > 2 * MaxInspectBytes + 2) inspected = inspected[..(2 * MaxInspectBytes + 2)];
 
             string? category = null;
             if (SqliRegex.IsMatch(inspected)) category = "sqli";
@@ -482,7 +772,6 @@ public sealed class DoorgooseGuard : IDisposable
                 }
                 else
                 {
-                    // DNS-resolved SSRF defense: resolve hostname and block if any returned IP is private/metadata.
                     try
                     {
                         var resolved = _options.DnsResolver is not null
@@ -666,23 +955,166 @@ public sealed class DoorgooseGuard : IDisposable
         return cur;
     }
 
-    private VirtualPatchRule? FindMatchingVirtualPatch(string route)
+    private static bool IsSafeWildcardValue(string value, int maxLen)
+    {
+        if (value.Length > maxLen || value.Contains("**", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        var wildcards = 0;
+        foreach (var ch in value)
+        {
+            if (ch < 0x20 || ch == 0x7f)
+            {
+                return false;
+            }
+            if (ch == '*')
+            {
+                wildcards++;
+                if (wildcards > MaxRuleWildcards)
+                {
+                    return false;
+                }
+            }
+            else if ("(){}[\\]+?|^$".Contains(ch, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool MatchSafeWildcard(string pattern, string input, bool anchored)
+    {
+        var pat = pattern.Trim().ToLowerInvariant();
+        if (pat.Length == 0) return true;
+        var maxLen = anchored ? MaxRulePathLength : MaxRulePatternLength;
+        if (!IsSafeWildcardValue(pat, maxLen)) return false;
+
+        var text = input.ToLowerInvariant();
+        var parts = pat.Split('*');
+        if (parts.Length == 1)
+        {
+            return anchored ? text == pat : text.Contains(pat, StringComparison.Ordinal);
+        }
+        var pos = 0;
+        var last = parts.Length - 1;
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var part = parts[i];
+            if (part.Length == 0) continue;
+            if (anchored && i == 0)
+            {
+                if (!text.StartsWith(part, StringComparison.Ordinal)) return false;
+                pos = part.Length;
+            }
+            else if (anchored && i == last)
+            {
+                return text.Length >= pos + part.Length && text.EndsWith(part, StringComparison.Ordinal);
+            }
+            else
+            {
+                var idx = text.IndexOf(part, pos, StringComparison.Ordinal);
+                if (idx < 0) return false;
+                pos = idx + part.Length;
+            }
+        }
+        return true;
+    }
+
+    private static bool MatchRouteGlob(string glob, string routePath)
+    {
+        var cleanGlob = glob.Trim();
+        if (cleanGlob.Length == 0) return false;
+        var pathOnly = routePath.Trim();
+        var sp = pathOnly.IndexOf(' ');
+        if (sp >= 0) pathOnly = pathOnly[(sp + 1)..].Trim();
+        var q = pathOnly.IndexOf('?');
+        if (q >= 0) pathOnly = pathOnly[..q];
+        return MatchSafeWildcard(cleanGlob, pathOnly, anchored: true);
+    }
+
+    private GuardDecision? EvaluateVirtualPatches(
+        string routeMethod,
+        string route,
+        string fullRoute,
+        string query,
+        string headers,
+        string body,
+        bool onlyBodyRules,
+        Stopwatch sw)
     {
         var rules = _virtualPatches;
         if (rules.Count == 0) return null;
         var pathOnly = route.Split('?', 2)[0];
         foreach (var rule in rules)
         {
-            if (!string.IsNullOrWhiteSpace(rule.Service)
+            if (string.IsNullOrWhiteSpace(rule.RouteGlob)) continue;
+            if (!string.IsNullOrEmpty(rule.Service)
                 && rule.Service != "*"
-                && !string.Equals(rule.Service, _options.Service, StringComparison.OrdinalIgnoreCase))
+                && !string.Equals(rule.Service, _options.Service, StringComparison.Ordinal))
             {
                 continue;
             }
-            var regex = "^" + Regex.Escape(rule.RouteGlob).Replace("\\*", ".*") + "$";
-            if (Regex.IsMatch(pathOnly, regex, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(20)))
+            var ruleMethod = (rule.Method ?? string.Empty).Trim();
+            if (!string.IsNullOrEmpty(ruleMethod)
+                && ruleMethod != "*"
+                && (string.IsNullOrEmpty(routeMethod) || !string.Equals(ruleMethod, routeMethod, StringComparison.OrdinalIgnoreCase)))
             {
-                return rule;
+                continue;
+            }
+            var rulePattern = (rule.Pattern ?? string.Empty).Trim();
+            var target = rule.Target is null ? "path" : rule.Target.Trim().ToLowerInvariant();
+            if (onlyBodyRules && (string.IsNullOrEmpty(rulePattern) || target != "body"))
+            {
+                continue;
+            }
+            if (!MatchRouteGlob(rule.RouteGlob, pathOnly))
+            {
+                continue;
+            }
+            if (!string.IsNullOrEmpty(rulePattern))
+            {
+                if (!IsSafeWildcardValue(rulePattern, MaxRulePatternLength))
+                {
+                    continue;
+                }
+                var surface = target switch
+                {
+                    "path" => $"{pathOnly}\n{LenientPercentDecode(pathOnly)}",
+                    "query" => string.IsNullOrEmpty(query) ? string.Empty : $"{query}\n{LenientPercentDecode(query)}",
+                    "header" => headers,
+                    "body" => string.IsNullOrEmpty(body) ? string.Empty : $"{body}\n{LenientPercentDecode(body)}",
+                    _ => string.Empty,
+                };
+                if (string.IsNullOrEmpty(surface) || !MatchSafeWildcard(rulePattern, surface, anchored: false))
+                {
+                    continue;
+                }
+            }
+
+            var vpLatencyUs = Math.Max(1, (long)(sw.Elapsed.TotalMilliseconds * 1000.0));
+            var vpBlock = string.Equals(rule.Mode?.Trim(), "block", StringComparison.OrdinalIgnoreCase);
+            var status = ToRuleStatus(rule.ResponseStatus);
+            var snippet = $"vpatch {rule.PatchId}";
+            EnqueueTelemetry(new GuardTelemetryEvent(
+                Service: _options.Service,
+                SdkRuntime: "guard-dotnet",
+                Mode: "rasp",
+                Category: "vpatch",
+                SymbolOrRoute: fullRoute,
+                SinkTaintHits: 1,
+                SymbolExecutions: 1,
+                Blocked: vpBlock,
+                EvalLatencyUs: (int)vpLatencyUs,
+                RedactedSnippet: snippet,
+                RuleId: rule.PatchId,
+                FindingId: rule.LinkedFindingId
+            ));
+            if (vpBlock)
+            {
+                sw.Stop();
+                return new GuardDecision(false, "vpatch", snippet, vpLatencyUs, rule.PatchId, status);
             }
         }
         return null;
@@ -696,18 +1128,18 @@ public sealed class DoorgooseGuard : IDisposable
         if (bytes.Length == 4)
         {
             if (bytes[0] == 10 || bytes[0] == 127 || bytes[0] == 0) return true;
-            if (bytes[0] == 169 && bytes[1] == 254) return true; // Cloud IMDS 169.254.169.254
+            if (bytes[0] == 169 && bytes[1] == 254) return true;
             if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) return true;
             if (bytes[0] == 192 && bytes[1] == 168) return true;
-            if (bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127) return true; // CGNAT
+            if (bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127) return true;
             if (bytes[0] == 198 && (bytes[1] == 18 || bytes[1] == 19)) return true;
             if (bytes[0] >= 224) return true;
             return false;
         }
         if (bytes.Length == 16)
         {
-            if ((bytes[0] & 0xFE) == 0xFC) return true; // IPv6 ULA fc00::/7
-            if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B) return true; // NAT64 64:ff9b::/96
+            if ((bytes[0] & 0xFE) == 0xFC) return true;
+            if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B) return true;
         }
         return ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6Multicast || IPAddress.IPv6None.Equals(ip) || IPAddress.IPv6Any.Equals(ip);
     }
@@ -731,8 +1163,22 @@ public sealed class DoorgooseGuard : IDisposable
         _channel.Writer.TryWrite(ev);
     }
 
+    private TimeSpan NextBundleDelay()
+    {
+        var baseIv = _options.BundleRefreshInterval > TimeSpan.Zero ? _options.BundleRefreshInterval : TimeSpan.FromSeconds(60);
+        var maxJMs = Math.Max(0, (int)_options.BundleJitterMax.TotalMilliseconds);
+        var jitterMs = maxJMs > 0 ? Random.Shared.Next(0, maxJMs + 1) : 0;
+        return baseIv + TimeSpan.FromMilliseconds(jitterMs);
+    }
+
     private async Task RunTelemetryLoopAsync(CancellationToken ct)
     {
+        var pollBundle = ShouldPollBundle();
+        if (pollBundle)
+        {
+            try { await RefreshBundleAsync(ct).ConfigureAwait(false); }
+            catch { }
+        }
         try
         {
             await SendBatchAsync(new[] { BuildHeartbeatEvent("startup") }, ct).ConfigureAwait(false);
@@ -746,11 +1192,13 @@ public sealed class DoorgooseGuard : IDisposable
         var hbPeriod = _options.HeartbeatInterval > TimeSpan.Zero ? _options.HeartbeatInterval : TimeSpan.FromSeconds(60);
         var nextFlush = DateTimeOffset.UtcNow + flushPeriod;
         var nextHb = DateTimeOffset.UtcNow + hbPeriod;
+        var nextBundle = pollBundle ? DateTimeOffset.UtcNow + NextBundleDelay() : DateTimeOffset.MaxValue;
 
         while (!ct.IsCancellationRequested)
         {
             var now = DateTimeOffset.UtcNow;
             var nextTick = nextFlush < nextHb ? nextFlush : nextHb;
+            if (pollBundle && nextBundle < nextTick) nextTick = nextBundle;
             var delay = nextTick - now;
             if (delay < TimeSpan.FromMilliseconds(25)) delay = TimeSpan.FromMilliseconds(25);
 
@@ -764,6 +1212,11 @@ public sealed class DoorgooseGuard : IDisposable
             }
 
             now = DateTimeOffset.UtcNow;
+            if (pollBundle && now >= nextBundle)
+            {
+                nextBundle = now + NextBundleDelay();
+                await RefreshBundleAsync(ct).ConfigureAwait(false);
+            }
             if (now >= nextHb)
             {
                 nextHb = now + hbPeriod;

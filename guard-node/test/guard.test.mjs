@@ -61,6 +61,11 @@ test('flushes gzip-compressed telemetry batches with X-Doorgoose-Guard-Key heade
   let receivedEvents = []
 
   const server = http.createServer((req, res) => {
+    if (req.method !== 'POST' || req.url !== '/api/v1/guard/ingest') {
+      res.writeHead(404)
+      res.end()
+      return
+    }
     receivedKey = String(req.headers['x-doorgoose-guard-key'] ?? '')
     receivedEncoding = String(req.headers['content-encoding'] ?? '')
     const chunks = []
@@ -455,4 +460,498 @@ test('verifies Ed25519 PolicyBundle, enforces vpatch rules, and opens circuit br
   assert.equal(skipped.sent, 0)
   assert.equal(fetchCalls, 3, 'Circuit breaker MUST suppress network calls during 60s cooldown')
   await shutdownGuard()
+})
+
+test('protection rules match method, path, query, header and body safely and monitor never shadows block', async () => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const spki = publicKey.export({ format: 'der', type: 'spki' })
+  const rawPubB64 = Buffer.from(spki.subarray(spki.length - 32)).toString('base64')
+
+  const bundlePayload = JSON.stringify({
+    bundleVersion: '2027-01-01#rev12',
+    revision: 12,
+    globalMode: 'block',
+    virtualPatches: [
+      {
+        patchId: 'gr_monitor_all_exports',
+        name: 'Monitor exports',
+        service: '*',
+        method: 'GET',
+        mode: 'monitor',
+        routeGlob: '/api/exports/*',
+        target: 'path',
+        pattern: '',
+        responseStatus: 403,
+      },
+      {
+        patchId: 'gr_block_export_override',
+        name: 'Block raw export query',
+        service: '*',
+        method: 'GET',
+        mode: 'block',
+        routeGlob: '/api/exports/*',
+        target: 'query',
+        pattern: 'format=raw',
+        responseStatus: 403,
+      },
+      {
+        patchId: 'gr_block_debug_header',
+        name: 'Block debug header',
+        service: '*',
+        method: '*',
+        mode: 'block',
+        routeGlob: '/api/*',
+        target: 'header',
+        pattern: 'x-debug-bypass: 1',
+        responseStatus: 403,
+      },
+      {
+        patchId: 'gr_block_admin_body',
+        name: 'Block role override',
+        service: '*',
+        method: 'POST',
+        mode: 'block',
+        routeGlob: '/api/profile',
+        target: 'body',
+        pattern: 'is_admin=true',
+        responseStatus: 403,
+      },
+      {
+        patchId: 'gr_unsafe_regex_ignored',
+        name: 'Unsafe regex ignored',
+        service: '*',
+        method: 'GET',
+        mode: 'block',
+        routeGlob: '/api/safe',
+        target: 'query',
+        pattern: '(a+)+$',
+        responseStatus: 403,
+      },
+    ],
+    aiMcpGuardrails: { reversibleTokenization: false },
+  })
+  const sigB64 = sign(null, Buffer.from(bundlePayload, 'utf8'), privateKey).toString('base64')
+
+  const guard = initGuard({
+    service: 'web-api',
+    key: 'dg_guard_rules_test',
+    gzip: false,
+    flushIntervalMs: 0,
+    heartbeatIntervalMs: 0,
+    fetchImpl: async () => new Response(JSON.stringify({ accepted: 1 }), { status: 200 }),
+  })
+  assert.equal(await guard.applyPolicyBundle(bundlePayload, sigB64, rawPubB64), true)
+
+  const handler = guard.wrapFetch(() => new Response('ok', { status: 200 }))
+
+  // Monitor rule allows normal export, while later block rule still blocks format=raw.
+  const okExport = await handler(new Request('https://app.example/api/exports/report.csv?format=csv'))
+  assert.equal(okExport.status, 200)
+  const blockedQuery = await handler(new Request('https://app.example/api/exports/report.csv?format=raw'))
+  assert.equal(blockedQuery.status, 403)
+  assert.equal((await blockedQuery.json()).ruleId, 'gr_block_export_override')
+
+  // Wrong HTTP method is not blocked by GET-only rule.
+  const wrongMethod = await handler(new Request('https://app.example/api/exports/report.csv?format=raw', { method: 'POST' }))
+  assert.equal(wrongMethod.status, 200)
+
+  // Header rule blocks matching header value.
+  const blockedHeader = await handler(new Request('https://app.example/api/orders', { headers: { 'X-Debug-Bypass': '1' } }))
+  assert.equal(blockedHeader.status, 403)
+  assert.equal((await blockedHeader.json()).ruleId, 'gr_block_debug_header')
+
+  // Body rule blocks matching POST body.
+  const blockedBody = await handler(
+    new Request('https://app.example/api/profile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'name=alex&is_admin=true',
+    }),
+  )
+  assert.equal(blockedBody.status, 403)
+  assert.equal((await blockedBody.json()).ruleId, 'gr_block_admin_body')
+
+  // Unsafe regex pattern is never evaluated as a regex and cannot hang the app.
+  const safeRes = await handler(new Request('https://app.example/api/safe?q=' + 'a'.repeat(40) + '!'))
+  assert.equal(safeRes.status, 200)
+
+  await shutdownGuard()
+})
+
+test('sanitizes malformed rules, requires method when set, defaults missing mode to monitor, and avoids duplicate body-pass telemetry', async () => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const spki = publicKey.export({ format: 'der', type: 'spki' })
+  const rawPubB64 = Buffer.from(spki.subarray(spki.length - 32)).toString('base64')
+
+  const bundlePayload = JSON.stringify({
+    bundleVersion: '2027-01-01#rev13',
+    revision: 13,
+    globalMode: 'block',
+    virtualPatches: [
+      null,
+      'bad',
+      { patchId: 'no_glob' },
+      {
+        patchId: 'gr_missing_mode',
+        service: '*',
+        method: '*',
+        mode: '',
+        routeGlob: '/api/missing-mode',
+        responseStatus: 403,
+      },
+      {
+        patchId: 'gr_post_only',
+        service: '*',
+        method: 'POST',
+        mode: 'block',
+        routeGlob: '/api/post-only',
+        responseStatus: 403,
+      },
+      {
+        patchId: 'gr_monitor_once',
+        service: '*',
+        method: 'POST',
+        mode: 'monitor',
+        routeGlob: '/api/double-check',
+        target: 'query',
+        pattern: 'flag=1',
+        responseStatus: 403,
+      },
+    ],
+    aiMcpGuardrails: { reversibleTokenization: false },
+  })
+  const sigB64 = sign(null, Buffer.from(bundlePayload, 'utf8'), privateKey).toString('base64')
+
+  const sentEvents = []
+  const guard = initGuard({
+    service: 'web-api',
+    key: 'dg_guard_point5_test',
+    mode: 'block',
+    gzip: false,
+    flushIntervalMs: 0,
+    heartbeatIntervalMs: 0,
+    fetchImpl: async (_url, init) => {
+      const parsed = JSON.parse(String(init.body))
+      if (Array.isArray(parsed.events)) sentEvents.push(...parsed.events)
+      return new Response(JSON.stringify({ accepted: 1 }), { status: 200 })
+    },
+  })
+  assert.equal(await guard.applyPolicyBundle(bundlePayload, sigB64, rawPubB64), true)
+
+  // Missing mode defaults to monitor even when guard mode is block.
+  assert.equal(guard.evaluateVirtualPatch('GET /api/missing-mode'), null)
+
+  // Method-restricted rule does not match when routeMethod is empty.
+  assert.equal(guard.evaluateVirtualPatch('/api/post-only'), null)
+  assert.equal(guard.evaluateVirtualPatch('POST /api/post-only')?.allowed, false)
+
+  // POST with body only emits one monitor telemetry event for a query-targeted rule.
+  const handler = guard.wrapFetch(() => new Response('ok', { status: 200 }))
+  const beforeCount = sentEvents.length
+  const res = await handler(
+    new Request('https://app.example/api/double-check?flag=1', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hello: 'world' }),
+    }),
+  )
+  assert.equal(res.status, 200)
+  await guard.flush()
+  const monitorHits = sentEvents
+    .slice(beforeCount)
+    .filter((ev) => ev.category === 'vpatch' && ev.symbol_or_route === 'POST /api/double-check')
+  assert.equal(monitorHits.length, 1, `expected 1 monitor event, got ${monitorHits.length}`)
+
+  await shutdownGuard()
+})
+
+test('auto-loads signed PolicyBundle from local server with the configured public key, verifies ETag/304, rejects older/bad, and blocks/passes', async () => {
+  const { publicKey: pub1, privateKey: priv1 } = generateKeyPairSync('ed25519')
+  const { publicKey: pub2, privateKey: priv2 } = generateKeyPairSync('ed25519')
+  const spki1 = pub1.export({ format: 'der', type: 'spki' })
+  const spki2 = pub2.export({ format: 'der', type: 'spki' })
+  const rawPub1B64 = Buffer.from(spki1.subarray(spki1.length - 32)).toString('base64')
+  const rawPub2B64 = Buffer.from(spki2.subarray(spki2.length - 32)).toString('base64')
+
+  const makeFeedResponse = (rev, pathGlob, priv, pubB64, publishedAt = '2027-01-02T00:00:00Z') => {
+    const payload = JSON.stringify({
+      bundleVersion: `2027-01-02#rev${rev}`,
+      revision: rev,
+      globalMode: 'block',
+      virtualPatches: pathGlob
+        ? [
+            {
+              patchId: `gr_rev_${rev}`,
+              service: '*',
+              method: 'GET',
+              mode: 'block',
+              routeGlob: pathGlob,
+              target: 'path',
+              responseStatus: 403,
+            },
+          ]
+        : [],
+      aiMcpGuardrails: { reversibleTokenization: false },
+      publishedAt,
+    })
+    const sig = sign(null, Buffer.from(payload, 'utf8'), priv).toString('base64')
+    return {
+      etag: `"etag-rev-${rev}"`,
+      body: {
+        payload: Buffer.from(payload, 'utf8').toString('base64'),
+        signature: sig,
+        public_key: pubB64,
+      },
+    }
+  }
+
+  let current = makeFeedResponse(2, '/api/blocked-1/*', priv1, rawPub1B64)
+  let forceMode = 'normal' // 'normal' | '401' | '500' | 'bad_sig' | 'bad_json'
+  const seenKeys = []
+  const seenIfNoneMatch = []
+
+  const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/api/v1/guard/bundle') {
+      seenKeys.push(String(req.headers['x-doorgoose-guard-key'] ?? ''))
+      seenIfNoneMatch.push(String(req.headers['if-none-match'] ?? ''))
+      if (forceMode === '401') {
+        res.writeHead(401, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'unauthorized' }))
+        return
+      }
+      if (forceMode === '500') {
+        res.writeHead(500)
+        res.end('down')
+        return
+      }
+      if (forceMode === 'bad_json') {
+        res.writeHead(200, { 'Content-Type': 'application/json', ETag: '"bad-json"' })
+        res.end('{not-json')
+        return
+      }
+      if (forceMode === 'normal' && req.headers['if-none-match'] === current.etag) {
+        res.writeHead(304, { ETag: current.etag })
+        res.end()
+        return
+      }
+      const body =
+        forceMode === 'bad_sig'
+          ? { ...current.body, signature: Buffer.alloc(64, 7).toString('base64') }
+          : current.body
+      res.writeHead(200, { 'Content-Type': 'application/json', ETag: current.etag })
+      res.end(JSON.stringify(body))
+      return
+    }
+    res.writeHead(202, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ accepted: 0 }))
+  })
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  const port = typeof addr === 'object' && addr ? addr.port : 0
+
+  try {
+    // 1. Node client loads on start when given key and endpoint, blocks matching & passes clean request.
+    const guard = initGuard({
+      service: 'orders-api',
+      key: 'dg_guard_feed_test',
+      publicKey: rawPub1B64,
+      endpoint: `http://127.0.0.1:${port}/api/v1/guard/ingest`,
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      bundleIntervalMs: 60_000,
+    })
+
+    // Poll briefly until startup fetch finishes (never holds up app requests).
+    const handler = guard.wrapFetch(() => new Response('ok', { status: 200 }))
+    for (let i = 0; i < 40; i++) {
+      const probe = await handler(new Request('https://app.example/api/blocked-1/secret'))
+      if (probe.status === 403) break
+      await new Promise((r) => setTimeout(r, 10))
+    }
+
+    assert.equal(seenKeys[0], 'dg_guard_feed_test')
+    assert.equal((await handler(new Request('https://app.example/api/blocked-1/secret'))).status, 403)
+    assert.equal((await handler(new Request('https://app.example/api/health'))).status, 200)
+
+    // 2. Subsequent refresh sends If-None-Match and handles 304 keeping existing bundle.
+    assert.equal(await guard.refreshBundle(), true)
+    assert.equal(seenIfNoneMatch[1], '"etag-rev-2"')
+    assert.equal((await handler(new Request('https://app.example/api/blocked-1/secret'))).status, 403)
+
+    // 3. Rejects 401, 500, malformed JSON, bad signature, older revision, and switched public_key; keeps rev 2.
+    current = makeFeedResponse(3, '/api/blocked-3/*', priv1, rawPub1B64)
+    forceMode = '401'
+    assert.equal(await guard.refreshBundle(), false)
+    forceMode = '500'
+    assert.equal(await guard.refreshBundle(), false)
+    forceMode = 'bad_json'
+    assert.equal(await guard.refreshBundle(), false)
+    forceMode = 'bad_sig'
+    assert.equal(await guard.refreshBundle(), false)
+    assert.equal((await handler(new Request('https://app.example/api/blocked-1/secret'))).status, 403)
+
+    // Older revision (rev 1 < rev 2) must be rejected even if validly signed with pub1.
+    forceMode = 'normal'
+    current = makeFeedResponse(1, '/api/blocked-old/*', priv1, rawPub1B64)
+    assert.equal(await guard.refreshBundle(), false)
+    assert.equal((await handler(new Request('https://app.example/api/blocked-1/secret'))).status, 403)
+    assert.equal((await handler(new Request('https://app.example/api/blocked-old/x'))).status, 200)
+
+    // A set signed by pub2 is refused while pub1 is the configured public key.
+    current = makeFeedResponse(4, '/api/blocked-4/*', priv2, rawPub2B64)
+    assert.equal(await guard.refreshBundle(), false)
+    assert.equal((await handler(new Request('https://app.example/api/blocked-1/secret'))).status, 403)
+    assert.equal((await handler(new Request('https://app.example/api/blocked-4/x'))).status, 200)
+
+    // Valid newer rev 5 signed by pinned pub1 is accepted.
+    current = makeFeedResponse(5, '/api/blocked-5/*', priv1, rawPub1B64)
+    assert.equal(await guard.refreshBundle(), true)
+    assert.equal((await handler(new Request('https://app.example/api/blocked-5/x'))).status, 403)
+    assert.equal((await handler(new Request('https://app.example/api/blocked-1/secret'))).status, 200)
+
+    await shutdownGuard()
+
+    // 4. Configured publicKey in settings is strictly used instead of response public_key.
+    current = makeFeedResponse(6, '/api/pinned-only/*', priv2, rawPub2B64)
+    const pinnedGuard = initGuard({
+      service: 'pinned-api',
+      key: 'dg_guard_feed_test',
+      endpoint: `http://127.0.0.1:${port}/api/v1/guard/ingest`,
+      publicKey: rawPub1B64,
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      bundleIntervalMs: 60_000,
+    })
+    assert.equal(await pinnedGuard.refreshBundle(), false, 'must ignore answer public_key (pub2) and reject when signed by priv2 instead of configured pub1')
+
+    current = makeFeedResponse(7, '/api/pinned-only/*', priv1, rawPub2B64)
+    assert.equal(await pinnedGuard.refreshBundle(), true, 'must verify with configured pub1 even if answer public_key differs')
+    const pinnedHandler = pinnedGuard.wrapFetch(() => new Response('ok', { status: 200 }))
+    assert.equal((await pinnedHandler(new Request('https://app.example/api/pinned-only/a'))).status, 403)
+    assert.equal((await pinnedHandler(new Request('https://app.example/api/ok'))).status, 200)
+    await shutdownGuard()
+
+    // 5. Service that is gone does not hold up app requests and fails open.
+    const t0 = performance.now()
+    const deadGuard = initGuard({
+      service: 'dead-feed-api',
+      key: 'dg_guard_dead',
+      endpoint: 'http://127.0.0.1:1/api/v1/guard/ingest',
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      bundleIntervalMs: 60_000,
+      bundleTimeoutMs: 200,
+    })
+    const deadHandler = deadGuard.wrapFetch(() => new Response('still-serving', { status: 200 }))
+    const deadRes = await deadHandler(new Request('https://app.example/api/orders'))
+    assert.equal(deadRes.status, 200)
+    assert.equal(await deadRes.text(), 'still-serving')
+    assert.ok(performance.now() - t0 < 1000, 'request must never be held up when bundle server is gone')
+    assert.equal(await deadGuard.refreshBundle(), false)
+    await shutdownGuard()
+
+    // 6. Client stays off when address is missing.
+    let calledWithoutAddress = false
+    const noAddrGuard = initGuard({
+      service: 'no-addr-api',
+      key: 'dg_guard_no_addr',
+      flushIntervalMs: 0,
+      heartbeatIntervalMs: 0,
+      fetchImpl: async () => {
+        calledWithoutAddress = true
+        return new Response('{}', { status: 200 })
+      },
+    })
+    assert.equal(await noAddrGuard.refreshBundle(), false)
+    assert.equal(calledWithoutAddress, false)
+    await shutdownGuard()
+
+    // 7. Cloudflare Workers: no timers/fetch in constructor; asks in waitUntil when last answer is older than 60s.
+    const prevWebSocketPair = globalThis.WebSocketPair
+    globalThis.WebSocketPair = function MockWebSocketPair() {}
+    const origNow = Date.now
+    let fakeNow = 1_700_000_000_000
+    Date.now = () => fakeNow
+    try {
+      let workerBundleFetchCalls = 0
+      let workerIngestFetchCalls = 0
+      current = makeFeedResponse(8, '/api/worker-block/*', priv1, rawPub1B64)
+      const workerGuard = initGuard({
+        service: 'cf-worker-feed',
+        publicKey: rawPub1B64,
+        endpoint: `http://127.0.0.1:${port}/api/v1/guard/ingest`,
+        flushIntervalMs: 0,
+        heartbeatIntervalMs: 0,
+        fetchImpl: async (url, init) => {
+          if (String(url).endsWith('/api/v1/guard/bundle')) {
+            workerBundleFetchCalls++
+          } else {
+            workerIngestFetchCalls++
+          }
+          return globalThis.fetch(url, init)
+        },
+      })
+      assert.equal(workerBundleFetchCalls, 0, 'Worker constructor must not fetch or start timers')
+      assert.equal(workerIngestFetchCalls, 0, 'Worker constructor must not flush or start timers')
+
+      const waitUntilList = []
+      const workerHandler = workerGuard.wrapFetch(() => new Response('worker-ok', { status: 200 }))
+      const res1 = await workerHandler(
+        new Request('https://worker.example/api/worker-block/x'),
+        { DOORGOOSE_GUARD_KEY: 'dg_guard_cf_feed' },
+        { waitUntil: (p) => waitUntilList.push(p) },
+      )
+      // First request is NOT held up by bundle fetch.
+      assert.equal(res1.status, 200)
+      assert.equal(waitUntilList.length, 1, 'Worker must schedule bundle load in waitUntil on first request')
+      await Promise.all(waitUntilList)
+      assert.equal(workerBundleFetchCalls, 1)
+
+      // Subsequent request within 60s uses loaded bundle (blocks matching, passes clean) and does NOT refetch.
+      const res2 = await workerHandler(
+        new Request('https://worker.example/api/worker-block/x'),
+        { DOORGOOSE_GUARD_KEY: 'dg_guard_cf_feed' },
+        { waitUntil: (p) => waitUntilList.push(p) },
+      )
+      assert.equal(res2.status, 403)
+      const resPass = await workerHandler(
+        new Request('https://worker.example/api/public'),
+        { DOORGOOSE_GUARD_KEY: 'dg_guard_cf_feed' },
+        { waitUntil: (p) => waitUntilList.push(p) },
+      )
+      assert.equal(resPass.status, 200)
+      await Promise.all(waitUntilList)
+      assert.equal(workerBundleFetchCalls, 1, 'Worker must not refetch bundle before 60s')
+
+      // After 60s, Worker asks again via waitUntil.
+      current = makeFeedResponse(9, '/api/worker-block-v2/*', priv1, rawPub1B64)
+      fakeNow += 61_000
+      const beforeWaitUntil = waitUntilList.length
+      const res3 = await workerHandler(
+        new Request('https://worker.example/api/public'),
+        { DOORGOOSE_GUARD_KEY: 'dg_guard_cf_feed' },
+        { waitUntil: (p) => waitUntilList.push(p) },
+      )
+      assert.equal(res3.status, 200)
+      assert.equal(waitUntilList.length, beforeWaitUntil + 1, 'Worker must refresh in waitUntil when last answer is older than 60s')
+      await Promise.all(waitUntilList)
+      assert.equal(workerBundleFetchCalls, 2)
+      assert.equal(
+        (await workerHandler(new Request('https://worker.example/api/worker-block-v2/y'), {}, { waitUntil: () => {} }))
+          .status,
+        403,
+      )
+      await shutdownGuard()
+    } finally {
+      Date.now = origNow
+      if (prevWebSocketPair === undefined) {
+        delete globalThis.WebSocketPair
+      } else {
+        globalThis.WebSocketPair = prevWebSocketPair
+      }
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
 })

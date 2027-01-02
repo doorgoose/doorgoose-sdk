@@ -7,6 +7,16 @@ export interface GuardConfig {
     key?: string;
     /** Ingest URL (defaults to https://app.doorgoose.com/api/v1/guard/ingest). */
     endpoint?: string;
+    /** Ed25519 public key (base64) that signs server rule sets. Without it, no rule set is fetched or applied. */
+    publicKey?: string;
+    /** Optional workspace id. When set, a rule set for another workspace is refused. */
+    workspaceId?: string;
+    /** Optional bundle feed URL override (defaults to deriving /api/v1/guard/bundle from endpoint). */
+    bundleEndpoint?: string;
+    /** Bundle feed refresh interval in ms (default 60000). */
+    bundleIntervalMs?: number;
+    /** Bundle feed HTTP timeout in ms (default 5000). */
+    bundleTimeoutMs?: number;
     /** Enforcement mode for local sinks ('block' by default). */
     mode?: GuardMode;
     /** Fail-open invariant: errors inside Guard never break app traffic. */
@@ -34,13 +44,18 @@ export interface GuardConfig {
     /** Fail-open circuit breaker cooldown after 3 consecutive telemetry failures in ms (default 60000). */
     circuitBreakerCooldownMs?: number;
 }
+export type GuardRuleTarget = 'path' | 'query' | 'header' | 'body';
 export interface VirtualPatchRule {
     patchId: string;
+    name?: string;
     cve?: string;
     linkedFindingId?: string;
     service?: string;
+    method?: string;
     mode: GuardMode;
     routeGlob: string;
+    target?: GuardRuleTarget;
+    pattern?: string;
     responseStatus?: number;
 }
 export interface AIMCPPolicy {
@@ -114,6 +129,21 @@ export declare class DoorgooseGuard {
     private key;
     private endpoint;
     private readonly hasExplicitEndpoint;
+    private readonly hasExplicitBundleEndpoint;
+    private bundleUrl;
+    private configuredPublicKey;
+    private readonly workspaceId;
+    private noKeyWarned;
+    private bundleEtag;
+    private currentBundleRevision;
+    private currentBundlePublishedAtMs;
+    private lastBundleAnswerAtMs;
+    private lastBundleAttemptAtMs;
+    private bundleFetchInFlight;
+    private bundleTimer;
+    private bundleAbortController;
+    private readonly bundleIntervalMs;
+    private readonly bundleTimeoutMs;
     private readonly mode;
     private readonly maxQueueSize;
     private readonly useGzip;
@@ -150,9 +180,28 @@ export declare class DoorgooseGuard {
     wrapOutboundFetch(fetchFn?: typeof fetch): typeof fetch;
     /** Lenient percent-decoder that never throws on stray `%` characters and handles double-encoding. */
     private static safePercentDecode;
+    private isBundleFeedEnabled;
+    private scheduleBundlePoll;
+    private isOlderBundle;
+    private activateVerifiedBundle;
+    /** Fetches the latest signed PolicyBundle from the rules feed (fail-open). */
+    refreshBundle(): Promise<boolean>;
+    /** Writes one plain warning for a guard with a key but no public key. Rule sets are then never fetched. */
+    private warnMissingPublicKeyOnce;
+    /** A rule set for another workspace is refused only when a workspace is configured. */
+    private isForThisWorkspace;
+    private fetchAndApplyBundle;
     /** Verifies an Ed25519-signed PolicyBundle and activates its virtual patch rules. */
     applyPolicyBundle(payload: string | Uint8Array, signatureB64: string, publicKeyB64: string): Promise<boolean>;
-    evaluateVirtualPatch(route: string): GuardDecision | null;
+    evaluateVirtualPatch(route: string, ctx?: {
+        method?: string;
+        path?: string;
+        query?: string;
+        headers?: string;
+        body?: string;
+    }, opts?: {
+        onlyBodyRules?: boolean;
+    }): GuardDecision | null;
     private inspectSurface;
     /** Node / Express / Connect middleware with strict fail-open guarantees. */
     middleware(): (req: {
@@ -160,6 +209,8 @@ export declare class DoorgooseGuard {
         url?: string;
         originalUrl?: string;
         query?: Record<string, unknown>;
+        headers?: Record<string, string | string[] | undefined>;
+        body?: unknown;
     }, res: {
         statusCode: number;
         setHeader?: (k: string, v: string) => void;
