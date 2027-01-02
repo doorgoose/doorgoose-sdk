@@ -15,7 +15,7 @@ npm install @doorgoose/guard
 Or via GitHub Releases / Packages:
 
 ```bash
-npm install https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.13/doorgoose-guard-0.9.13.tgz
+npm install https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.14/doorgoose-guard-0.9.14.tgz
 ```
 
 ## Quickstart (Node / Express)
@@ -26,6 +26,7 @@ import { initGuard } from '@doorgoose/guard'
 const guard = initGuard({
   service: 'my-api',
   key: process.env.DOORGOOSE_GUARD_KEY,
+  publicKey: process.env.DOORGOOSE_GUARD_PUBLIC_KEY,
   endpoint: 'https://app.doorgoose.com/api/v1/guard/ingest',
 })
 
@@ -36,6 +37,8 @@ app.use(guard.middleware())
 await guard.sendHeartbeat('GET /healthz')
 ```
 
+Rule sets are applied only when a public key is set, through `publicKey` or `DOORGOOSE_GUARD_PUBLIC_KEY`. Without one the guard writes one warning, fetches no rule sets, and keeps running. `workspaceId` is optional and, when set, refuses rule sets for another workspace.
+
 ## Quickstart (Cloudflare Workers / TanStack Start)
 
 ```ts
@@ -43,7 +46,7 @@ import { initGuard } from '@doorgoose/guard'
 
 const guard = initGuard({
   service: 'my-worker',
-  // Reads env.DOORGOOSE_GUARD_KEY automatically on first request if omitted here
+  // Reads env.DOORGOOSE_GUARD_KEY and env.DOORGOOSE_GUARD_PUBLIC_KEY automatically on first request if omitted here
 })
 
 export default {

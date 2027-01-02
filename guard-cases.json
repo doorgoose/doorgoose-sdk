@@ -1,0 +1,742 @@
+{
+  "version": 1,
+  "limits": {
+    "maxPatternLength": 128,
+    "maxPathLength": 200,
+    "maxWildcards": 4,
+    "maxInspectBytes": 16384
+  },
+  "cases": [
+    {
+      "name": "path_exact_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_path_exact",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/admin/export",
+          "target": "path",
+          "pattern": "",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/admin/export",
+        "query": "",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_path_exact",
+      "expectedStatus": 403
+    },
+    {
+      "name": "path_wildcard_glob_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_path_glob",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/exports/*",
+          "target": "path",
+          "pattern": "",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/exports/monthly.csv",
+        "query": "",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_path_glob",
+      "expectedStatus": 403
+    },
+    {
+      "name": "path_glob_case_insensitive_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_path_ci",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/Exports/*",
+          "target": "path",
+          "pattern": "",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/API/exports/Q1.csv",
+        "query": "",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_path_ci",
+      "expectedStatus": 403
+    },
+    {
+      "name": "path_glob_non_matching_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_path_glob",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/exports/*",
+          "target": "path",
+          "pattern": "",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/orders/42",
+        "query": "",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "path_middle_wildcard_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_mid_glob",
+          "service": "*",
+          "method": "*",
+          "mode": "block",
+          "routeGlob": "/api/*/export",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/v2/export",
+        "query": "",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_mid_glob",
+      "expectedStatus": 403
+    },
+    {
+      "name": "method_mismatch_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_get_only",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/exports/*",
+          "target": "query",
+          "pattern": "format=raw",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/exports/report.csv",
+        "query": "format=raw",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "method_required_when_set_empty_method_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_post_only",
+          "service": "*",
+          "method": "POST",
+          "mode": "block",
+          "routeGlob": "/api/post-only",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "",
+        "path": "/api/post-only",
+        "query": "",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "method_omitted_matches_any_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_any_method",
+          "service": "*",
+          "mode": "block",
+          "routeGlob": "/api/legacy/*",
+          "responseStatus": 451
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/legacy/item",
+        "query": "",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_any_method",
+      "expectedStatus": 451
+    },
+    {
+      "name": "service_mismatch_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_other_svc",
+          "service": "billing-api",
+          "method": "*",
+          "mode": "block",
+          "routeGlob": "/api/exports/*",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/exports/report.csv",
+        "query": "",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "service_exact_match_block",
+      "service": "checkout-api",
+      "rules": [
+        {
+          "patchId": "gr_checkout_only",
+          "service": "checkout-api",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/exports/*",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/exports/report.csv",
+        "query": "",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_checkout_only",
+      "expectedStatus": 403
+    },
+    {
+      "name": "target_path_pattern_percent_decoded_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_path_pat",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/files/*",
+          "target": "path",
+          "pattern": "../admin",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/files/%2e%2e%2fadmin",
+        "query": "",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_path_pat",
+      "expectedStatus": 403
+    },
+    {
+      "name": "target_query_pattern_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_query_raw",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/exports/*",
+          "target": "query",
+          "pattern": "format=raw",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/exports/report.csv",
+        "query": "format=raw",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_query_raw",
+      "expectedStatus": 403
+    },
+    {
+      "name": "target_query_pattern_mismatch_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_query_raw",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/exports/*",
+          "target": "query",
+          "pattern": "format=raw",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/exports/report.csv",
+        "query": "format=csv",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "target_query_percent_and_plus_decoded_with_stray_percent_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_query_role",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/search",
+          "target": "query",
+          "pattern": "role=super admin",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/search",
+        "query": "pct=100%&role%3Dsuper+admin",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_query_role",
+      "expectedStatus": 403
+    },
+    {
+      "name": "target_header_pattern_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_header_debug",
+          "service": "*",
+          "method": "*",
+          "mode": "block",
+          "routeGlob": "/api/*",
+          "target": "header",
+          "pattern": "x-debug-bypass: 1",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/orders",
+        "query": "",
+        "headers": {
+          "X-Debug-Bypass": "1"
+        },
+        "body": ""
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_header_debug",
+      "expectedStatus": 403
+    },
+    {
+      "name": "target_header_wildcard_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_header_ua",
+          "service": "*",
+          "method": "*",
+          "mode": "block",
+          "routeGlob": "/api/*",
+          "target": "header",
+          "pattern": "user-agent:*sqlmap*",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/orders",
+        "query": "",
+        "headers": {
+          "User-Agent": "sqlmap/1.7.2"
+        },
+        "body": ""
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_header_ua",
+      "expectedStatus": 403
+    },
+    {
+      "name": "target_header_mismatch_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_header_debug",
+          "service": "*",
+          "method": "*",
+          "mode": "block",
+          "routeGlob": "/api/*",
+          "target": "header",
+          "pattern": "x-debug-bypass: 1",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/orders",
+        "query": "",
+        "headers": {
+          "X-Debug-Bypass": "0"
+        },
+        "body": ""
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "target_body_form_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_body_admin",
+          "service": "*",
+          "method": "POST",
+          "mode": "block",
+          "routeGlob": "/api/profile",
+          "target": "body",
+          "pattern": "is_admin=true",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/profile",
+        "query": "",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        "body": "name=alex&is_admin=true"
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_body_admin",
+      "expectedStatus": 403
+    },
+    {
+      "name": "target_body_percent_decoded_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_body_admin",
+          "service": "*",
+          "method": "POST",
+          "mode": "block",
+          "routeGlob": "/api/profile",
+          "target": "body",
+          "pattern": "is_admin=true",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/profile",
+        "query": "",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        "body": "name=alex&is_admin%3Dtrue"
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_body_admin",
+      "expectedStatus": 403
+    },
+    {
+      "name": "target_body_mismatch_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_body_admin",
+          "service": "*",
+          "method": "POST",
+          "mode": "block",
+          "routeGlob": "/api/profile",
+          "target": "body",
+          "pattern": "is_admin=true",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/profile",
+        "query": "",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        "body": "name=alex&is_admin=false"
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "monitor_does_not_shadow_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_mon_exports",
+          "service": "*",
+          "method": "GET",
+          "mode": "monitor",
+          "routeGlob": "/api/exports/*",
+          "target": "path",
+          "pattern": "",
+          "responseStatus": 403
+        },
+        {
+          "patchId": "gr_blk_exports_raw",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/exports/*",
+          "target": "query",
+          "pattern": "format=raw",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/exports/report.csv",
+        "query": "format=raw",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_blk_exports_raw",
+      "expectedStatus": 403
+    },
+    {
+      "name": "missing_mode_defaults_to_monitor_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_missing_mode",
+          "service": "*",
+          "method": "*",
+          "mode": "",
+          "routeGlob": "/api/missing-mode",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/missing-mode",
+        "query": "",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "unsafe_regex_pattern_ignored_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_unsafe_redos",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/safe",
+          "target": "query",
+          "pattern": "(a+)+$",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/safe",
+        "query": "q=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "double_star_pattern_rejected_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_double_star",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/safe",
+          "target": "query",
+          "pattern": "a**b",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/safe",
+        "query": "a123b",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "too_many_wildcards_pattern_rejected_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_five_stars",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/safe",
+          "target": "query",
+          "pattern": "a*b*c*d*e*f",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/safe",
+        "query": "a1b2c3d4e5f",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "pattern_over_128_chars_rejected_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_long_pat",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/safe",
+          "target": "query",
+          "pattern": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/safe",
+        "query": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "routeglob_over_200_chars_rejected_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_long_glob",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "query": "",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "linear_glob_four_wildcards_no_backtrack_pass",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_four_stars",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/*a*a*a*a",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!",
+        "query": "",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "passed"
+    },
+    {
+      "name": "dot_allowed_in_pattern_block",
+      "service": "web-api",
+      "rules": [
+        {
+          "patchId": "gr_dot_pat",
+          "service": "*",
+          "method": "GET",
+          "mode": "block",
+          "routeGlob": "/api/v1.0/*",
+          "target": "query",
+          "pattern": "file=secret.json",
+          "responseStatus": 403
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/v1.0/download",
+        "query": "file=secret.json",
+        "headers": {},
+        "body": ""
+      },
+      "outcome": "blocked",
+      "expectedRuleId": "gr_dot_pat",
+      "expectedStatus": 403
+    }
+  ]
+}

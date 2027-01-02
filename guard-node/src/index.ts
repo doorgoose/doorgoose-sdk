@@ -18,6 +18,16 @@ export interface GuardConfig {
   key?: string
   /** Ingest URL (defaults to https://app.doorgoose.com/api/v1/guard/ingest). */
   endpoint?: string
+  /** Ed25519 public key (base64) that signs server rule sets. Without it, no rule set is fetched or applied. */
+  publicKey?: string
+  /** Optional workspace id. When set, a rule set for another workspace is refused. */
+  workspaceId?: string
+  /** Optional bundle feed URL override (defaults to deriving /api/v1/guard/bundle from endpoint). */
+  bundleEndpoint?: string
+  /** Bundle feed refresh interval in ms (default 60000). */
+  bundleIntervalMs?: number
+  /** Bundle feed HTTP timeout in ms (default 5000). */
+  bundleTimeoutMs?: number
   /** Enforcement mode for local sinks ('block' by default). */
   mode?: GuardMode
   /** Fail-open invariant: errors inside Guard never break app traffic. */
@@ -46,13 +56,19 @@ export interface GuardConfig {
   circuitBreakerCooldownMs?: number
 }
 
+export type GuardRuleTarget = 'path' | 'query' | 'header' | 'body'
+
 export interface VirtualPatchRule {
   patchId: string
+  name?: string
   cve?: string
   linkedFindingId?: string
   service?: string
+  method?: string
   mode: GuardMode
   routeGlob: string
+  target?: GuardRuleTarget
+  pattern?: string
   responseStatus?: number
 }
 
@@ -120,11 +136,88 @@ export interface WorkerExecutionContext {
 }
 
 const DEFAULT_ENDPOINT = 'https://app.doorgoose.com/api/v1/guard/ingest'
+const DEFAULT_BUNDLE_INTERVAL_MS = 60_000
+const DEFAULT_BUNDLE_TIMEOUT_MS = 5_000
+const BUNDLE_JITTER_MAX_MS = 5_000
 const MAX_TRACKED_ROUTES = 100
 const CIRCUIT_BREAKER_THRESHOLD = 3
 const DEFAULT_CIRCUIT_COOLDOWN_MS = 60_000
 // ASN.1 X.509 SubjectPublicKeyInfo prefix for raw 32-byte Ed25519 public keys.
 const ED25519_SPKI_PREFIX = new Uint8Array([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00])
+
+function resolveBundleUrl(rawAddress: string): string {
+  const clean = rawAddress.trim().replace(/\/+$/, '')
+  if (!clean) return ''
+  if (clean.endsWith('/api/v1/guard/bundle')) return clean
+  if (clean.endsWith('/api/v1/guard/ingest')) {
+    return `${clean.slice(0, -'/api/v1/guard/ingest'.length)}/api/v1/guard/bundle`
+  }
+  return `${clean}/api/v1/guard/bundle`
+}
+
+/** Largest rule set answer the feed may send. Same limit as the Python guard. */
+const MAX_BUNDLE_RESPONSE_BYTES = 4 * 1024 * 1024
+
+/** Reads the feed answer as JSON and stops once it passes MAX_BUNDLE_RESPONSE_BYTES. */
+async function readBundleAnswer(res: Response): Promise<unknown> {
+  const reader = res.body?.getReader?.()
+  if (!reader) {
+    // No streaming body in this fetch implementation. The declared length was checked by the caller.
+    return res.json().catch(() => null)
+  }
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const piece = await reader.read()
+    if (piece.done) break
+    total += piece.value.byteLength
+    if (total > MAX_BUNDLE_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => undefined)
+      return null
+    }
+    chunks.push(piece.value)
+  }
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes))
+  } catch {
+    return null
+  }
+}
+
+function parsePolicyBundle(payload: string | Uint8Array): PolicyBundle | null {
+  try {
+    const text = typeof payload === 'string' ? payload : new TextDecoder().decode(payload)
+    const bundle = JSON.parse(text) as PolicyBundle
+    if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)) {
+      return null
+    }
+    if (bundle.aiMcpGuardrails?.reversibleTokenization === true) {
+      return null
+    }
+    return bundle
+  } catch {
+    return null
+  }
+}
+
+function extractVirtualPatches(bundle: PolicyBundle): VirtualPatchRule[] {
+  return Array.isArray(bundle.virtualPatches)
+    ? bundle.virtualPatches.filter(
+        (r): r is VirtualPatchRule =>
+          r !== null &&
+          typeof r === 'object' &&
+          !Array.isArray(r) &&
+          typeof r.routeGlob === 'string' &&
+          r.routeGlob.trim() !== '',
+      )
+    : []
+}
 
 function decodeBase64Bytes(b64: string): Uint8Array<ArrayBuffer> | null {
   try {
@@ -178,12 +271,63 @@ export async function verifyPolicyBundleSignature(
   }
 }
 
+const MAX_RULE_PATTERN_LENGTH = 128
+const MAX_RULE_PATH_LENGTH = 200
+const MAX_RULE_WILDCARDS = 4
+
+function isSafeWildcardValue(value: string, maxLen: number): boolean {
+  if (value.length > maxLen) return false
+  if (value.includes('**')) return false
+  let wildcards = 0
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return false
+    const ch = value[i]
+    if (ch === '*') {
+      wildcards += 1
+      if (wildcards > MAX_RULE_WILDCARDS) return false
+    } else if ('(){}[\\]+?|^$'.includes(ch)) {
+      return false
+    }
+  }
+  return true
+}
+
+/** Strictly linear wildcard match (splits on *, uses indexOf — zero RegExp backtracking). */
+function matchSafeWildcard(pattern: string, input: string, anchored: boolean): boolean {
+  const pat = pattern.trim().toLowerCase()
+  if (!pat) return true
+  if (!isSafeWildcardValue(pat, anchored ? MAX_RULE_PATH_LENGTH : MAX_RULE_PATTERN_LENGTH)) {
+    return false
+  }
+  const text = input.toLowerCase()
+  const parts = pat.split('*')
+  if (parts.length === 1) {
+    return anchored ? text === pat : text.includes(pat)
+  }
+  let pos = 0
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]
+    if (!part) continue
+    if (anchored && i === 0) {
+      if (!text.startsWith(part)) return false
+      pos = part.length
+    } else if (anchored && i === parts.length - 1) {
+      return text.length >= pos + part.length && text.endsWith(part)
+    } else {
+      const idx = text.indexOf(part, pos)
+      if (idx < 0) return false
+      pos = idx + part.length
+    }
+  }
+  return true
+}
+
 function matchRouteGlob(glob: string, routePath: string): boolean {
   const cleanGlob = glob.trim()
   if (!cleanGlob) return false
   const pathOnly = routePath.includes(' ') ? routePath.slice(routePath.indexOf(' ') + 1).trim() : routePath.trim()
-  const escaped = cleanGlob.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
-  return new RegExp(`^${escaped}$`, 'i').test(pathOnly)
+  return matchSafeWildcard(cleanGlob, pathOnly, true)
 }
 
 const SQLI_PATTERN =
@@ -379,6 +523,21 @@ export class DoorgooseGuard {
   private key: string
   private endpoint: string
   private readonly hasExplicitEndpoint: boolean
+  private readonly hasExplicitBundleEndpoint: boolean
+  private bundleUrl: string
+  private configuredPublicKey: string
+  private readonly workspaceId: string
+  private noKeyWarned = false
+  private bundleEtag = ''
+  private currentBundleRevision: number | null = null
+  private currentBundlePublishedAtMs: number | null = null
+  private lastBundleAnswerAtMs = 0
+  private lastBundleAttemptAtMs = 0
+  private bundleFetchInFlight: Promise<boolean> | null = null
+  private bundleTimer: ReturnType<typeof setTimeout> | null = null
+  private bundleAbortController: AbortController | null = null
+  private readonly bundleIntervalMs: number
+  private readonly bundleTimeoutMs: number
   private readonly mode: GuardMode
   private readonly maxQueueSize: number
   private readonly useGzip: boolean
@@ -405,12 +564,18 @@ export class DoorgooseGuard {
 
   constructor(config: GuardConfig) {
     this.service = (config.service || 'unknown-service').trim()
+    const envEndpoint = readProcessEnv('DOORGOOSE_GUARD_ENDPOINT')
+    const envBundleEndpoint = readProcessEnv('DOORGOOSE_GUARD_BUNDLE_ENDPOINT')
     this.key = (config.key ?? readProcessEnv('DOORGOOSE_GUARD_KEY')).trim()
     this.hasExplicitEndpoint = Boolean(config.endpoint && config.endpoint.trim())
-    this.endpoint = (config.endpoint || readProcessEnv('DOORGOOSE_GUARD_ENDPOINT') || DEFAULT_ENDPOINT).replace(
-      /\/+$/,
-      '',
-    )
+    this.hasExplicitBundleEndpoint = Boolean(config.bundleEndpoint && config.bundleEndpoint.trim())
+    this.endpoint = (config.endpoint || envEndpoint || DEFAULT_ENDPOINT).replace(/\/+$/, '')
+    this.bundleUrl = resolveBundleUrl(config.bundleEndpoint || envBundleEndpoint || config.endpoint || envEndpoint)
+    this.configuredPublicKey = (config.publicKey ?? readProcessEnv('DOORGOOSE_GUARD_PUBLIC_KEY')).trim()
+    this.workspaceId = (config.workspaceId ?? '').trim()
+    this.bundleIntervalMs =
+      config.bundleIntervalMs !== undefined ? Math.max(0, config.bundleIntervalMs) : DEFAULT_BUNDLE_INTERVAL_MS
+    this.bundleTimeoutMs = Math.max(50, config.bundleTimeoutMs ?? DEFAULT_BUNDLE_TIMEOUT_MS)
     this.mode = config.mode ?? 'block'
     this.maxQueueSize = Math.max(10, config.maxQueueSize ?? 500)
     this.useGzip = config.gzip ?? true
@@ -434,6 +599,15 @@ export class DoorgooseGuard {
         this.startupHeartbeatPending = true
       }
       return
+    }
+
+    if (this.isBundleFeedEnabled()) {
+      try {
+        void this.refreshBundle().catch(() => false)
+      } catch {
+        // fail-open
+      }
+      this.scheduleBundlePoll()
     }
 
     if (interval > 0 && typeof setInterval === 'function') {
@@ -498,7 +672,25 @@ export class DoorgooseGuard {
       typeof env.DOORGOOSE_GUARD_ENDPOINT === 'string' &&
       env.DOORGOOSE_GUARD_ENDPOINT.trim()
     ) {
-      this.endpoint = env.DOORGOOSE_GUARD_ENDPOINT.trim().replace(/\/+$/, '')
+      const clean = env.DOORGOOSE_GUARD_ENDPOINT.trim().replace(/\/+$/, '')
+      this.endpoint = clean
+      if (!this.hasExplicitBundleEndpoint && !this.bundleUrl) {
+        this.bundleUrl = resolveBundleUrl(clean)
+      }
+    }
+    if (
+      !this.hasExplicitBundleEndpoint &&
+      typeof env.DOORGOOSE_GUARD_BUNDLE_ENDPOINT === 'string' &&
+      env.DOORGOOSE_GUARD_BUNDLE_ENDPOINT.trim()
+    ) {
+      this.bundleUrl = resolveBundleUrl(env.DOORGOOSE_GUARD_BUNDLE_ENDPOINT)
+    }
+    if (
+      !this.configuredPublicKey &&
+      typeof env.DOORGOOSE_GUARD_PUBLIC_KEY === 'string' &&
+      env.DOORGOOSE_GUARD_PUBLIC_KEY.trim()
+    ) {
+      this.configuredPublicKey = env.DOORGOOSE_GUARD_PUBLIC_KEY.trim()
     }
   }
 
@@ -841,6 +1033,181 @@ export class DoorgooseGuard {
     return cur
   }
 
+  private isBundleFeedEnabled(): boolean {
+    return Boolean(!this.closed && this.key && this.bundleUrl && this.fetchImpl)
+  }
+
+  private scheduleBundlePoll(): void {
+    if (this.closed || this.edgeRuntime || this.bundleIntervalMs <= 0 || !this.isBundleFeedEnabled()) {
+      return
+    }
+    if (typeof setTimeout !== 'function') return
+    if (this.bundleTimer) {
+      clearTimeout(this.bundleTimer)
+      this.bundleTimer = null
+    }
+    const jitter = this.bundleIntervalMs >= 10_000 ? Math.floor(Math.random() * BUNDLE_JITTER_MAX_MS) : 0
+    this.bundleTimer = setTimeout(() => {
+      this.bundleTimer = null
+      if (this.closed) return
+      void this.refreshBundle().finally(() => {
+        this.scheduleBundlePoll()
+      })
+    }, this.bundleIntervalMs + jitter)
+    const unrefable = this.bundleTimer as unknown as { unref?: () => void }
+    if (typeof unrefable?.unref === 'function') {
+      unrefable.unref()
+    }
+  }
+
+  private isOlderBundle(bundle: PolicyBundle): boolean {
+    const incomingRev =
+      typeof bundle.revision === 'number' && Number.isFinite(bundle.revision) ? bundle.revision : null
+    const incomingPubRaw = typeof bundle.publishedAt === 'string' ? Date.parse(bundle.publishedAt) : Number.NaN
+    const incomingPubMs = Number.isFinite(incomingPubRaw) ? incomingPubRaw : null
+
+    if (this.currentBundleRevision !== null) {
+      if (incomingRev === null || incomingRev < this.currentBundleRevision) {
+        return true
+      }
+      if (incomingRev > this.currentBundleRevision) {
+        return false
+      }
+      return (
+        this.currentBundlePublishedAtMs !== null &&
+        incomingPubMs !== null &&
+        incomingPubMs < this.currentBundlePublishedAtMs
+      )
+    }
+
+    return (
+      this.currentBundlePublishedAtMs !== null &&
+      incomingPubMs !== null &&
+      incomingPubMs < this.currentBundlePublishedAtMs
+    )
+  }
+
+  private activateVerifiedBundle(bundle: PolicyBundle): void {
+    this.virtualPatches = extractVirtualPatches(bundle)
+    if (typeof bundle.revision === 'number' && Number.isFinite(bundle.revision)) {
+      this.currentBundleRevision = bundle.revision
+    }
+    if (typeof bundle.publishedAt === 'string') {
+      const parsed = Date.parse(bundle.publishedAt)
+      if (Number.isFinite(parsed)) {
+        this.currentBundlePublishedAtMs = parsed
+      }
+    }
+  }
+
+  /** Fetches the latest signed PolicyBundle from the rules feed (fail-open). */
+  async refreshBundle(): Promise<boolean> {
+    if (!this.isBundleFeedEnabled()) return false
+    if (!this.configuredPublicKey) {
+      this.warnMissingPublicKeyOnce()
+      return false
+    }
+    if (this.bundleFetchInFlight) return this.bundleFetchInFlight
+    const task = this.fetchAndApplyBundle().finally(() => {
+      if (this.bundleFetchInFlight === task) {
+        this.bundleFetchInFlight = null
+      }
+    })
+    this.bundleFetchInFlight = task
+    return task
+  }
+
+  /** Writes one plain warning for a guard with a key but no public key. Rule sets are then never fetched. */
+  private warnMissingPublicKeyOnce(): void {
+    if (this.noKeyWarned) return
+    this.noKeyWarned = true
+    try {
+      console.warn(
+        'doorgoose guard: no valid public_key configured (publicKey or DOORGOOSE_GUARD_PUBLIC_KEY); server rule sets are not applied',
+      )
+    } catch {
+      // fail-open
+    }
+  }
+
+  /** A rule set for another workspace is refused only when a workspace is configured. */
+  private isForThisWorkspace(bundle: PolicyBundle): boolean {
+    if (!this.workspaceId) return true
+    return typeof bundle.workspaceId === 'string' && bundle.workspaceId.trim() === this.workspaceId
+  }
+
+  private async fetchAndApplyBundle(): Promise<boolean> {
+    this.lastBundleAttemptAtMs = Date.now()
+    const controller = new AbortController()
+    this.bundleAbortController = controller
+    const timeout = setTimeout(() => controller.abort(), this.bundleTimeoutMs)
+    const unrefTimeout = timeout as unknown as { unref?: () => void }
+    if (typeof unrefTimeout?.unref === 'function') {
+      unrefTimeout.unref()
+    }
+    try {
+      const headers: Record<string, string> = {
+        'X-Doorgoose-Guard-Key': this.key,
+        Accept: 'application/json',
+      }
+      if (this.bundleEtag) {
+        headers['If-None-Match'] = this.bundleEtag
+      }
+      const res = await this.fetchImpl(this.bundleUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      })
+      if (res.status === 304) {
+        this.lastBundleAnswerAtMs = Date.now()
+        const etag = res.headers?.get?.('etag')?.trim()
+        if (etag) this.bundleEtag = etag
+        return true
+      }
+      if (!res.ok) {
+        this.onError?.(new Error(`Doorgoose Guard bundle HTTP ${res.status}`))
+        return false
+      }
+      const declaredLength = Number(res.headers?.get?.('content-length') ?? Number.NaN)
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_BUNDLE_RESPONSE_BYTES) {
+        return false
+      }
+      const data = (await readBundleAnswer(res)) as {
+        payload?: unknown
+        signature?: unknown
+      } | null
+      if (!data || typeof data.payload !== 'string' || typeof data.signature !== 'string') {
+        return false
+      }
+      const payloadBytes = decodeBase64Bytes(data.payload)
+      if (!payloadBytes || payloadBytes.byteLength === 0) {
+        return false
+      }
+      const valid = await verifyPolicyBundleSignature(payloadBytes, data.signature, this.configuredPublicKey)
+      if (!valid) {
+        return false
+      }
+      const bundle = parsePolicyBundle(payloadBytes)
+      if (!bundle || !this.isForThisWorkspace(bundle) || this.isOlderBundle(bundle)) {
+        return false
+      }
+      this.activateVerifiedBundle(bundle)
+      const etag = res.headers?.get?.('etag')?.trim()
+      if (etag) this.bundleEtag = etag
+      this.lastBundleAnswerAtMs = Date.now()
+      return true
+    } catch (err) {
+      this.onError?.(err)
+      return false
+    } finally {
+      clearTimeout(timeout)
+      if (this.bundleAbortController === controller) {
+        this.bundleAbortController = null
+      }
+    }
+  }
+
   /** Verifies an Ed25519-signed PolicyBundle and activates its virtual patch rules. */
   async applyPolicyBundle(
     payload: string | Uint8Array,
@@ -849,31 +1216,66 @@ export class DoorgooseGuard {
   ): Promise<boolean> {
     const valid = await verifyPolicyBundleSignature(payload, signatureB64, publicKeyB64)
     if (!valid) return false
-    try {
-      const text = typeof payload === 'string' ? payload : new TextDecoder().decode(payload)
-      const bundle = JSON.parse(text) as PolicyBundle
-      if (bundle.aiMcpGuardrails?.reversibleTokenization === true) {
-        return false
-      }
-      this.virtualPatches = Array.isArray(bundle.virtualPatches) ? bundle.virtualPatches.slice() : []
-      return true
-    } catch {
-      return false
-    }
+    const bundle = parsePolicyBundle(payload)
+    if (!bundle) return false
+    if (!this.isForThisWorkspace(bundle) || this.isOlderBundle(bundle)) return false
+    this.activateVerifiedBundle(bundle)
+    return true
   }
 
-  evaluateVirtualPatch(route: string): GuardDecision | null {
+  evaluateVirtualPatch(
+    route: string,
+    ctx?: { method?: string; path?: string; query?: string; headers?: string; body?: string },
+    opts?: { onlyBodyRules?: boolean },
+  ): GuardDecision | null {
     if (this.virtualPatches.length === 0) return null
     const start = nowMicros()
+    const spaceIdx = route.indexOf(' ')
+    const routeMethod = ctx?.method ?? (spaceIdx >= 0 ? route.slice(0, spaceIdx) : '')
+    const routePath = ctx?.path ?? (spaceIdx >= 0 ? route.slice(spaceIdx + 1) : route)
     for (const rule of this.virtualPatches) {
-      if (rule.service && rule.service !== '*' && rule.service !== this.service) {
+      if (!rule || typeof rule !== 'object' || typeof rule.routeGlob !== 'string') {
         continue
       }
-      if (!matchRouteGlob(rule.routeGlob, route)) {
+      const ruleService = typeof rule.service === 'string' ? rule.service : ''
+      if (ruleService && ruleService !== '*' && ruleService !== this.service) {
         continue
+      }
+      const ruleMethod = typeof rule.method === 'string' ? rule.method.trim() : ''
+      if (ruleMethod && ruleMethod !== '*' && (!routeMethod || ruleMethod.toUpperCase() !== routeMethod.toUpperCase())) {
+        continue
+      }
+      const rulePattern = typeof rule.pattern === 'string' ? rule.pattern.trim() : ''
+      const target = rule.target ?? 'path'
+      if (opts?.onlyBodyRules && (!rulePattern || target !== 'body')) {
+        continue
+      }
+      if (!matchRouteGlob(rule.routeGlob, routePath)) {
+        continue
+      }
+      if (rulePattern) {
+        if (!isSafeWildcardValue(rulePattern, MAX_RULE_PATTERN_LENGTH)) {
+          continue
+        }
+        let surface = ''
+        if (target === 'path') {
+          surface = `${routePath}\n${DoorgooseGuard.safePercentDecode(routePath)}`
+        } else if (target === 'query') {
+          const q = ctx?.query ?? ''
+          surface = q ? `${q}\n${DoorgooseGuard.safePercentDecode(q)}` : ''
+        } else if (target === 'header') {
+          surface = ctx?.headers ?? ''
+        } else if (target === 'body') {
+          const b = ctx?.body ?? ''
+          surface = b ? `${b}\n${DoorgooseGuard.safePercentDecode(b)}` : ''
+        }
+        if (!surface || !matchSafeWildcard(rulePattern, surface, false)) {
+          continue
+        }
       }
       const latency = Math.max(1, nowMicros() - start)
-      const blocking = (rule.mode || this.mode) === 'block'
+      const ruleMode = typeof rule.mode === 'string' ? rule.mode.trim().toLowerCase() : ''
+      const blocking = ruleMode === 'block'
       this.enqueue({
         finding_id: rule.linkedFindingId,
         service: this.service,
@@ -888,21 +1290,28 @@ export class DoorgooseGuard {
         eval_latency_us: latency,
         redacted_snippet: `vpatch ${rule.patchId}${rule.cve ? ` (${rule.cve})` : ''}`,
       })
-      return {
-        allowed: !blocking,
-        action: blocking ? 'block' : 'monitor',
-        category: 'vpatch',
-        ruleId: rule.patchId || 'dg_guard_vpatch',
-        reason: `Virtual patch ${rule.patchId} matched route ${route}`,
-        responseStatus: rule.responseStatus || 403,
-        evalLatencyUs: latency,
+      if (blocking) {
+        return {
+          allowed: false,
+          action: 'block',
+          category: 'vpatch',
+          ruleId: rule.patchId || 'dg_guard_vpatch',
+          reason: `Virtual patch ${rule.patchId} matched route ${route}`,
+          responseStatus: rule.responseStatus || 403,
+          evalLatencyUs: latency,
+        }
       }
     }
     return null
   }
 
-  private inspectSurface(inspected: string, route: string): GuardDecision | null {
-    const vpatch = this.evaluateVirtualPatch(route)
+  private inspectSurface(
+    inspected: string,
+    route: string,
+    ctx?: { method?: string; path?: string; query?: string; headers?: string; body?: string },
+    opts?: { onlyBodyRules?: boolean },
+  ): GuardDecision | null {
+    const vpatch = this.evaluateVirtualPatch(route, ctx, opts)
     if (vpatch && !vpatch.allowed) return vpatch
     const sqli = this.evaluateSql(inspected, route)
     if (!sqli.allowed) return sqli
@@ -915,18 +1324,51 @@ export class DoorgooseGuard {
 
   /** Node / Express / Connect middleware with strict fail-open guarantees. */
   middleware(): (
-    req: { method?: string; url?: string; originalUrl?: string; query?: Record<string, unknown> },
+    req: {
+      method?: string
+      url?: string
+      originalUrl?: string
+      query?: Record<string, unknown>
+      headers?: Record<string, string | string[] | undefined>
+      body?: unknown
+    },
     res: { statusCode: number; setHeader?: (k: string, v: string) => void; end: (body?: string) => void },
     next: (err?: unknown) => void,
   ) => void {
     return (req, res, next) => {
       try {
         const rawTarget = req.originalUrl ?? req.url ?? '/'
-        const pathOnly = rawTarget.split('?')[0] || '/'
-        const route = `${req.method ?? 'GET'} ${pathOnly}`
+        const qIdx = rawTarget.indexOf('?')
+        const pathOnly = (qIdx >= 0 ? rawTarget.slice(0, qIdx) : rawTarget) || '/'
+        const queryOnly = qIdx >= 0 ? rawTarget.slice(qIdx + 1) : ''
+        const method = (req.method ?? 'GET').toUpperCase()
+        const route = `${method} ${pathOnly}`
         this.recordRoute(route)
+        const headersText = req.headers
+          ? Object.entries(req.headers)
+              .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : (v ?? '')}`)
+              .join('\n')
+          : ''
+        const bodyText =
+          typeof req.body === 'string'
+            ? req.body.slice(0, this.maxInspectBytes)
+            : req.body !== undefined && req.body !== null
+              ? (() => {
+                  try {
+                    return JSON.stringify(req.body).slice(0, this.maxInspectBytes)
+                  } catch {
+                    return ''
+                  }
+                })()
+              : ''
         const inspected = `${rawTarget} ${DoorgooseGuard.safePercentDecode(rawTarget)}`
-        const blocked = this.inspectSurface(inspected, route)
+        const blocked = this.inspectSurface(inspected, route, {
+          method,
+          path: pathOnly,
+          query: queryOnly,
+          headers: headersText,
+          body: bodyText,
+        })
         if (blocked) {
           res.statusCode = blocked.responseStatus ?? 403
           res.setHeader?.('Content-Type', 'application/json')
@@ -966,6 +1408,20 @@ export class DoorgooseGuard {
 
       try {
         this.hydrateFromEnv(env)
+        if (this.edgeRuntime && this.isBundleFeedEnabled() && !this.bundleFetchInFlight && this.bundleIntervalMs > 0) {
+          const nowForBundle = Date.now()
+          const answerStale =
+            this.lastBundleAnswerAtMs === 0 || nowForBundle - this.lastBundleAnswerAtMs >= this.bundleIntervalMs
+          const attemptCooldownReady =
+            this.lastBundleAttemptAtMs === 0 ||
+            nowForBundle - this.lastBundleAttemptAtMs >= Math.min(this.bundleIntervalMs, 15_000)
+          if (answerStale && attemptCooldownReady) {
+            const refreshPromise = this.refreshBundle().catch(() => false)
+            if (ctx?.waitUntil) {
+              ctx.waitUntil(refreshPromise)
+            }
+          }
+        }
         const url = new URL(request.url)
         const route = `${request.method} ${url.pathname}`
         this.recordRoute(route)
@@ -973,9 +1429,18 @@ export class DoorgooseGuard {
         const rawTarget = url.pathname + url.search
         const decodedTarget = DoorgooseGuard.safePercentDecode(rawTarget)
         const urlInspected = `${rawTarget} ${decodedTarget}`
+        const headersText = Array.from(request.headers.entries())
+          .map(([k, v]) => `${k}: ${v}`)
+          .join('\n')
+        const ruleCtx = {
+          method: request.method,
+          path: url.pathname,
+          query: url.search.startsWith('?') ? url.search.slice(1) : url.search,
+          headers: headersText,
+        }
 
         // Inspect URL & query string FIRST so a body-read exception can never bypass URL protection.
-        let blocked = this.inspectSurface(urlInspected, route)
+        let blocked = this.inspectSurface(urlInspected, route, ruleCtx)
         if (
           !blocked &&
           this.inspectBody &&
@@ -1014,7 +1479,12 @@ export class DoorgooseGuard {
                 bodySnippet = (await cloned.text()).slice(0, this.maxInspectBytes)
               }
               if (bodySnippet) {
-                blocked = this.inspectSurface(`${bodySnippet} ${DoorgooseGuard.safePercentDecode(bodySnippet)}`, route)
+                blocked = this.inspectSurface(
+                  `${bodySnippet} ${DoorgooseGuard.safePercentDecode(bodySnippet)}`,
+                  route,
+                  { ...ruleCtx, body: bodySnippet },
+                  { onlyBodyRules: true },
+                )
               }
             } catch (bodyErr) {
               this.onError?.(bodyErr)
@@ -1180,6 +1650,14 @@ export class DoorgooseGuard {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer)
       this.heartbeatTimer = null
+    }
+    if (this.bundleTimer) {
+      clearTimeout(this.bundleTimer)
+      this.bundleTimer = null
+    }
+    if (this.bundleAbortController) {
+      this.bundleAbortController.abort()
+      this.bundleAbortController = null
     }
     await this.flush()
   }

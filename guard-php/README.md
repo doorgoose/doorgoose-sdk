@@ -17,3 +17,11 @@ if (!$decision['allowed']) {
     exit(json_encode(['error' => 'blocked_by_doorgoose_guard', 'category' => $decision['category']]));
 }
 ```
+
+## Signed rules from the server
+
+Signed rules from the server are checked only with a public key that you set, in the `public_key` option or in the `DOORGOOSE_GUARD_PUBLIC_KEY` environment variable. A key that comes inside a server answer is never used or remembered.
+
+Without a configured key, the server rules are not applied, the built-in rules still run, and one warning is written to the error log.
+
+Set `workspace_id` to accept only rule sets for that workspace. A rule set with another workspace id, or with no workspace id at all, is refused when `workspace_id` is set.

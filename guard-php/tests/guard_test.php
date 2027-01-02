@@ -24,6 +24,7 @@ $guard = new Guard([
     'mode' => 'block',
     'allowed_mcp_tools' => ['scan_snippet'],
     'register_shutdown' => false,
+    'bundle_cache_path' => false,
     'sender' => static function (array $payload) use (&$batches): int {
         $batches[] = $payload;
         return 202;
@@ -32,7 +33,6 @@ $guard = new Guard([
 
 $sqli = $guard->inspectRequest('GET', '/orders', 'q=1%20UNION%20SELECT%20*%20FROM%20users');
 assertTrue($sqli['allowed'] === false && $sqli['category'] === 'sqli', 'SQLi should be blocked');
-// Must buffer in memory rather than performing synchronous blocking HTTP on the request path!
 assertTrue(count($batches) === 0 && $guard->pendingCount() === 1, 'Telemetry must be buffered, not sent synchronously');
 
 $clean = $guard->inspectRequest('GET', '/orders', 'q=order-42');
@@ -57,7 +57,6 @@ assertTrue($mcpDeny['allowed'] === false && $mcpDeny['category'] === 'mcp_tool',
 $mcpAllow = $guard->inspectMcpTool('scan_snippet');
 assertTrue($mcpAllow['allowed'] === true, 'Allowlisted MCP tool should pass');
 
-// Flush batched telemetry and verify MCP block telemetry was emitted
 assertTrue($guard->flush() === true, 'Batch flush should succeed');
 assertTrue(count($batches) === 1, 'All buffered events should flush in a single batch');
 $categories = array_map(static fn(array $e): string => (string)$e['category'], $batches[0]['events']);
@@ -91,6 +90,19 @@ if (function_exists('sodium_crypto_sign_keypair')) {
 
     $vp = $guard->inspectRequest('GET', '/api/exports/payroll.csv', '');
     assertTrue($vp['allowed'] === false && $vp['category'] === 'vpatch', 'Virtual patch must block matching route');
+
+    // 2b. Wrong signature, changed rule and older revision are each refused; the revision 2 rule stays active
+    $wrongSigB64 = base64_encode(str_repeat(chr(0), 64));
+    assertTrue($guard->applyPolicyBundle($bundleJson, $wrongSigB64, $pubB64) === false, 'Wrong signature must be refused');
+    $changedRuleJson = str_replace(json_encode('/api/exports/*'), json_encode('/api/*'), $bundleJson);
+    assertTrue($changedRuleJson !== $bundleJson, 'Changed rule test must alter the bundle');
+    assertTrue($guard->applyPolicyBundle($changedRuleJson, $sigB64, $pubB64) === false, 'Changed rule must be refused');
+    $olderJson = str_replace('"revision":2', '"revision":1', $bundleJson);
+    assertTrue($olderJson !== $bundleJson, 'Older revision test must alter the bundle');
+    $olderSigB64 = base64_encode(sodium_crypto_sign_detached($olderJson, $sec));
+    assertTrue($guard->applyPolicyBundle($olderJson, $olderSigB64, $pubB64) === false, 'Older revision must be refused');
+    $stillVp = $guard->inspectRequest('GET', '/api/exports/payroll.csv', '');
+    assertTrue($stillVp['allowed'] === false && $stillVp['category'] === 'vpatch', 'Revision 2 rule must stay active after refusals');
 }
 
 // 3. PSR-15 GuardMiddleware
@@ -138,6 +150,7 @@ $cbGuard = new Guard([
     'service' => 'cb-php',
     'key' => 'dg_guard_cb_php',
     'register_shutdown' => false,
+    'bundle_cache_path' => false,
     'circuit_breaker_cooldown_s' => 60.0,
     'sender' => static function () use (&$failCalls): int {
         $failCalls++;
@@ -151,4 +164,434 @@ for ($i = 0; $i < 5; $i++) {
 assertTrue($cbGuard->isCircuitOpen() === true, 'Circuit breaker must open after 3 failures');
 assertTrue($failCalls === 3, 'Circuit breaker must suppress egress after 3 failures, got ' . $failCalls);
 
-echo "Doorgoose Guard PHP tests PASSED (16/16)\n";
+// 5. Shared protection rule cases + Bundle feed contract (when ext-sodium is loaded)
+if (function_exists('sodium_crypto_sign_keypair')) {
+    $casesRaw = file_get_contents(__DIR__ . '/../../guard-cases.json');
+    assertTrue(is_string($casesRaw) && $casesRaw !== '', 'guard-cases.json must exist');
+    $casesDoc = json_decode($casesRaw, true, 512, JSON_THROW_ON_ERROR);
+    $kp = sodium_crypto_sign_keypair();
+    $pubB64 = base64_encode(sodium_crypto_sign_publickey($kp));
+    $sec = sodium_crypto_sign_secretkey($kp);
+
+    foreach ($casesDoc['cases'] as $tc) {
+        $svc = (string)($tc['service'] ?? 'web-api');
+        $ruleGuard = new Guard(['service' => $svc, 'key' => '', 'mode' => 'block', 'register_shutdown' => false, 'bundle_cache_path' => false]);
+        $bundleJson = json_encode([
+            'bundleVersion' => 'test#1',
+            'revision' => 1,
+            'virtualPatches' => $tc['rules'],
+            'aiMcpGuardrails' => ['reversibleTokenization' => false],
+        ], JSON_THROW_ON_ERROR);
+        $sigB64 = base64_encode(sodium_crypto_sign_detached($bundleJson, $sec));
+        assertTrue($ruleGuard->applyPolicyBundle($bundleJson, $sigB64, $pubB64) === true, 'Case bundle apply: ' . $tc['name']);
+
+        $req = $tc['request'];
+        $hdrLines = [];
+        foreach (($req['headers'] ?? []) as $hk => $hv) {
+            $hdrLines[] = $hk . ': ' . $hv;
+        }
+        $dec = $ruleGuard->inspectRequest(
+            (string)$req['method'],
+            (string)$req['path'],
+            '',
+            (string)($req['query'] ?? ''),
+            implode("\n", $hdrLines),
+            (string)($req['body'] ?? '')
+        );
+        if ($tc['outcome'] === 'blocked') {
+            assertTrue($dec['allowed'] === false, 'Expected block for ' . $tc['name']);
+            if (!empty($tc['expectedRuleId'])) {
+                assertTrue(($dec['rule_id'] ?? '') === $tc['expectedRuleId'], 'Expected ruleId for ' . $tc['name']);
+            }
+            if (!empty($tc['expectedStatus'])) {
+                assertTrue(($dec['response_status'] ?? 403) === (int)$tc['expectedStatus'], 'Expected status for ' . $tc['name']);
+            }
+        } else {
+            assertTrue($dec['allowed'] === true, 'Expected pass for ' . $tc['name']);
+        }
+    }
+
+    // Bundle feed contract: ETag/304, older rejection, bad sig, key change refusal, 401, configured public_key only
+    $kp1 = sodium_crypto_sign_keypair();
+    $pub1B64 = base64_encode(sodium_crypto_sign_publickey($kp1));
+    $sec1 = sodium_crypto_sign_secretkey($kp1);
+    $kp2 = sodium_crypto_sign_keypair();
+    $pub2B64 = base64_encode(sodium_crypto_sign_publickey($kp2));
+    $sec2 = sodium_crypto_sign_secretkey($kp2);
+
+    $makeResp = static function (int $rev, string $ruleId, string $sec, string $pubB64): array {
+        $bundleJson = json_encode([
+            'bundleVersion' => 'v' . $rev,
+            'revision' => $rev,
+            'virtualPatches' => [[
+                'patchId' => $ruleId,
+                'service' => '*',
+                'method' => 'GET',
+                'mode' => 'block',
+                'routeGlob' => '/api/feed/' . $ruleId,
+                'responseStatus' => 403,
+            ]],
+            'aiMcpGuardrails' => ['reversibleTokenization' => false],
+        ], JSON_THROW_ON_ERROR);
+        $sig = sodium_crypto_sign_detached($bundleJson, $sec);
+        $body = json_encode([
+            'payload' => base64_encode($bundleJson),
+            'signature' => base64_encode($sig),
+            'public_key' => $pubB64,
+        ], JSON_THROW_ON_ERROR);
+        return [$body, '"rev-' . $ruleId . '"'];
+    };
+
+    $mode = 0;
+    $seenKey = '';
+    $seenIfNoneMatch = '';
+    $fetcher = static function (string $url, array $headers, float $timeoutS) use (&$mode, &$seenKey, &$seenIfNoneMatch, $makeResp, $sec1, $pub1B64, $sec2, $pub2B64): array {
+        $seenKey = $headers['X-Doorgoose-Guard-Key'] ?? '';
+        $seenIfNoneMatch = $headers['If-None-Match'] ?? '';
+        return match ($mode) {
+            0 => (static function () use ($makeResp, $sec1, $pub1B64): array {
+                [$b, $e] = $makeResp(5, 'r5', $sec1, $pub1B64);
+                return ['status' => 200, 'headers' => ['ETag' => $e], 'body' => $b];
+            })(),
+            1 => ['status' => 304, 'headers' => [], 'body' => ''],
+            2 => (static function () use ($makeResp, $sec1, $pub1B64): array {
+                [$b, $e] = $makeResp(4, 'r4', $sec1, $pub1B64);
+                return ['status' => 200, 'headers' => ['ETag' => $e], 'body' => $b];
+            })(),
+            3 => (static function () use ($makeResp, $sec2, $pub1B64): array {
+                [$b] = $makeResp(6, 'r6_badsig', $sec2, $pub1B64);
+                return ['status' => 200, 'headers' => ['ETag' => '"bad"'], 'body' => $b];
+            })(),
+            4 => (static function () use ($makeResp, $sec2, $pub2B64): array {
+                [$b, $e] = $makeResp(6, 'r6_pub2', $sec2, $pub2B64);
+                return ['status' => 200, 'headers' => ['ETag' => $e], 'body' => $b];
+            })(),
+            5 => ['status' => 401, 'headers' => [], 'body' => ''],
+            default => (static function () use ($makeResp, $sec1, $pub1B64): array {
+                [$b, $e] = $makeResp(7, 'r7', $sec1, $pub1B64);
+                return ['status' => 200, 'headers' => ['ETag' => $e], 'body' => $b];
+            })(),
+        };
+    };
+
+    $feedGuard = new Guard([
+        'service' => 'feed-php',
+        'key' => 'dg_guard_feed_php',
+        'public_key' => $pub1B64,
+        'mode' => 'block',
+        'register_shutdown' => false,
+        'bundle_cache_path' => false,
+        'bundle_fetcher' => $fetcher,
+    ]);
+    assertTrue($feedGuard->refreshBundle() === true, 'Initial bundle rev5 should load');
+    assertTrue($seenKey === 'dg_guard_feed_php', 'X-Doorgoose-Guard-Key must be sent');
+    assertTrue($feedGuard->inspectRequest('GET', '/api/feed/r5', '')['allowed'] === false, 'rev5 rule must block');
+
+    $mode = 1;
+    assertTrue($feedGuard->refreshBundle() === true, '304 should succeed');
+    assertTrue($seenIfNoneMatch === '"rev-r5"', 'If-None-Match must match ETag');
+    assertTrue($feedGuard->inspectRequest('GET', '/api/feed/r5', '')['allowed'] === false, 'rev5 must remain after 304');
+
+    foreach ([2, 3, 4, 5] as $badMode) {
+        $mode = $badMode;
+        assertTrue($feedGuard->refreshBundle() === false, 'Bad feed mode ' . $badMode . ' must fail');
+        assertTrue($feedGuard->inspectRequest('GET', '/api/feed/r5', '')['allowed'] === false, 'rev5 must remain after mode ' . $badMode);
+    }
+
+    $mode = 6;
+    assertTrue($feedGuard->refreshBundle() === true, 'rev7 signed by pinned key must apply');
+    assertTrue($feedGuard->inspectRequest('GET', '/api/feed/r7', '')['allowed'] === false, 'rev7 must block');
+
+    $mode = 4;
+    $pinnedGuard = new Guard([
+        'service' => 'pinned-php',
+        'key' => 'dg_guard_pinned_php',
+        'public_key' => $pub1B64,
+        'mode' => 'block',
+        'register_shutdown' => false,
+        'bundle_cache_path' => false,
+        'bundle_fetcher' => $fetcher,
+    ]);
+    assertTrue($pinnedGuard->refreshBundle() === false, 'Configured public_key must reject pub2');
+    $mode = 6;
+    assertTrue($pinnedGuard->refreshBundle() === true, 'Configured public_key must accept pub1');
+
+    // 6. Repairs: no server key, workspace id, status range, read and redirect limits, bounded patterns, cache, revision
+    $tmpDir = sys_get_temp_dir() . '/dg-php-test-' . bin2hex(random_bytes(6));
+    mkdir($tmpDir, 0700, true);
+    $errorLog = $tmpDir . '/error.log';
+    ini_set('error_log', $errorLog);
+
+    $bundleDoc = static function (array $patches, int $revision, ?string $workspaceId): array {
+        $doc = [
+            'bundleVersion' => 'dg6-' . $revision,
+            'revision' => $revision,
+            'virtualPatches' => $patches,
+            'aiMcpGuardrails' => ['reversibleTokenization' => false],
+        ];
+        if ($workspaceId !== null) {
+            $doc['workspaceId'] = $workspaceId;
+        }
+        return $doc;
+    };
+    $vpatch = static function (string $patchId, string $routeGlob, array $extra = []): array {
+        return array_merge([
+            'patchId' => $patchId,
+            'service' => '*',
+            'method' => 'GET',
+            'mode' => 'block',
+            'routeGlob' => $routeGlob,
+            'responseStatus' => 403,
+        ], $extra);
+    };
+    $signDoc = static function (array $doc, string $sec): array {
+        $json = json_encode($doc, JSON_THROW_ON_ERROR);
+        return [$json, base64_encode(sodium_crypto_sign_detached($json, $sec))];
+    };
+    $serverAnswer = static function (string $json, string $sigB64) use ($pub2B64): array {
+        return [
+            'status' => 200,
+            'headers' => ['ETag' => '"s6"'],
+            'body' => json_encode(['payload' => base64_encode($json), 'signature' => $sigB64, 'public_key' => $pub2B64], JSON_THROW_ON_ERROR),
+        ];
+    };
+    $fixedFetcher = static function (array $resp): callable {
+        return static function (string $url, array $headers, float $timeoutS) use ($resp): array {
+            return $resp;
+        };
+    };
+
+    // 6a. No configured key: server rules are not applied and the warning is written once
+    [$jsonOne, $sigOne] = $signDoc($bundleDoc([$vpatch('k6one', '/api/k6/one')], 1, null), $sec1);
+    $keyless = new Guard([
+        'service' => 'keyless-php',
+        'key' => 'made-up-key-6a',
+        'mode' => 'block',
+        'register_shutdown' => false,
+        'bundle_cache_path' => false,
+        'bundle_fetcher' => $fixedFetcher($serverAnswer($jsonOne, $sigOne)),
+    ]);
+    assertTrue($keyless->refreshBundle() === false, 'Without a configured key the server rules must not load');
+    assertTrue($keyless->refreshBundle() === false, 'Without a configured key the server rules must not load on repeat');
+    assertTrue($keyless->inspectRequest('GET', '/api/k6/one', '')['allowed'] === true, 'Only built-in rules apply without a configured key');
+    $warnCount = substr_count((string)@file_get_contents($errorLog), 'no public key is configured');
+    assertTrue($warnCount === 1, 'Missing key must warn exactly once, got ' . $warnCount);
+
+    // 6b. The cache holds no key or revision and is checked again with the configured key only
+    $cachePath = $tmpDir . '/bundle-cache.json';
+    $cacheWriter = new Guard([
+        'service' => 'cache-php',
+        'key' => 'dg_cache_php',
+        'public_key' => $pub1B64,
+        'mode' => 'block',
+        'register_shutdown' => false,
+        'bundle_cache_path' => $cachePath,
+        'bundle_fetcher' => $fixedFetcher($serverAnswer($jsonOne, $sigOne)),
+    ]);
+    assertTrue($cacheWriter->refreshBundle() === true, 'A set signed by the configured key must load');
+    $cacheText = (string)file_get_contents($cachePath);
+    assertTrue($cacheText !== '' && !str_contains($cacheText, $pub1B64) && !str_contains($cacheText, $pub2B64), 'Cache must not store a public key');
+    assertTrue(!str_contains($cacheText, 'public_key') && !str_contains($cacheText, '"revision"'), 'Cache must not store a key or revision field');
+    $cacheSameKey = new Guard(['service' => 'cache-php', 'key' => 'dg_cache_php', 'public_key' => $pub1B64, 'mode' => 'block', 'register_shutdown' => false, 'bundle_cache_path' => $cachePath]);
+    assertTrue($cacheSameKey->inspectRequest('GET', '/api/k6/one', '')['allowed'] === false, 'Cached set must apply with the configured key');
+    $cacheOtherKey = new Guard(['service' => 'cache-php', 'key' => 'dg_cache_php', 'public_key' => $pub2B64, 'mode' => 'block', 'register_shutdown' => false, 'bundle_cache_path' => $cachePath]);
+    assertTrue($cacheOtherKey->inspectRequest('GET', '/api/k6/one', '')['allowed'] === true, 'Cached set signed by another key must not apply');
+
+    // 6c. workspace_id: a set for another workspace, or with no workspaceId, is refused
+    [$jsonWsA, $sigWsA] = $signDoc($bundleDoc([$vpatch('ws6a', '/api/ws6/a')], 1, 'ws-a'), $sec1);
+    [$jsonWsB, $sigWsB] = $signDoc($bundleDoc([$vpatch('ws6b', '/api/ws6/b')], 1, 'ws-b'), $sec1);
+    [$jsonWsN, $sigWsN] = $signDoc($bundleDoc([$vpatch('ws6n', '/api/ws6/n')], 1, null), $sec1);
+    $wsGuard = new Guard(['service' => 'ws-php', 'key' => '', 'mode' => 'block', 'register_shutdown' => false, 'bundle_cache_path' => false, 'workspace_id' => 'ws-a']);
+    assertTrue($wsGuard->applyPolicyBundle($jsonWsB, $sigWsB, $pub1B64) === false, 'A set for another workspace must be refused');
+    assertTrue($wsGuard->applyPolicyBundle($jsonWsN, $sigWsN, $pub1B64) === false, 'A set without workspaceId must be refused when a workspace is configured');
+    assertTrue($wsGuard->applyPolicyBundle($jsonWsA, $sigWsA, $pub1B64) === true, 'A set for the configured workspace must apply');
+    assertTrue($wsGuard->inspectRequest('GET', '/api/ws6/a', '')['allowed'] === false, 'Workspace rule must block');
+
+    // 6d. Rule status: only 400 to 599 is used, anything else becomes 403
+    [$jsonSt, $sigSt] = $signDoc($bundleDoc([
+        $vpatch('st200', '/api/st6/ok', ['responseStatus' => 200]),
+        $vpatch('st451', '/api/st6/gone', ['responseStatus' => 451]),
+        $vpatch('st700', '/api/st6/big', ['responseStatus' => 700]),
+    ], 1, 'ws-a'), $sec1);
+    $stGuard = new Guard(['service' => 'status-php', 'key' => '', 'mode' => 'block', 'register_shutdown' => false, 'bundle_cache_path' => false, 'workspace_id' => 'ws-a']);
+    assertTrue($stGuard->applyPolicyBundle($jsonSt, $sigSt, $pub1B64) === true, 'Status set must apply');
+    assertTrue(($stGuard->inspectRequest('GET', '/api/st6/ok', '')['response_status'] ?? 0) === 403, 'Status 200 must become 403');
+    assertTrue(($stGuard->inspectRequest('GET', '/api/st6/gone', '')['response_status'] ?? 0) === 451, 'Status 451 must be kept');
+    assertTrue(($stGuard->inspectRequest('GET', '/api/st6/big', '')['response_status'] ?? 0) === 403, 'Status 700 must become 403');
+
+    // 6e. An empty target matches nothing, an absent target means the path
+    [$jsonTg, $sigTg] = $signDoc($bundleDoc([
+        $vpatch('tg-empty', '/api/tg6/empty', ['target' => '', 'pattern' => 'empty']),
+        $vpatch('tg-absent', '/api/tg6/absent', ['pattern' => 'absent']),
+    ], 1, 'ws-a'), $sec1);
+    $tgGuard = new Guard(['service' => 'target-php', 'key' => '', 'mode' => 'block', 'register_shutdown' => false, 'bundle_cache_path' => false, 'workspace_id' => 'ws-a']);
+    assertTrue($tgGuard->applyPolicyBundle($jsonTg, $sigTg, $pub1B64) === true, 'Target set must apply');
+    assertTrue($tgGuard->inspectRequest('GET', '/api/tg6/empty', '')['allowed'] === true, 'An empty target must match nothing');
+    assertTrue($tgGuard->inspectRequest('GET', '/api/tg6/absent', '')['allowed'] === false, 'An absent target must match the path');
+
+    // 6f. Within one run an older revision stays refused
+    [$jsonR3, $sigR3] = $signDoc($bundleDoc([$vpatch('rv3', '/api/rv6/three')], 3, 'ws-a'), $sec1);
+    [$jsonR2, $sigR2] = $signDoc($bundleDoc([$vpatch('rv2', '/api/rv6/two')], 2, 'ws-a'), $sec1);
+    $revGuard = new Guard(['service' => 'rev-php', 'key' => '', 'mode' => 'block', 'register_shutdown' => false, 'bundle_cache_path' => false, 'workspace_id' => 'ws-a']);
+    assertTrue($revGuard->applyPolicyBundle($jsonR3, $sigR3, $pub1B64) === true, 'Revision 3 must apply');
+    assertTrue($revGuard->applyPolicyBundle($jsonR2, $sigR2, $pub1B64) === false, 'An older revision must be refused in one run');
+    assertTrue($revGuard->inspectRequest('GET', '/api/rv6/three', '')['allowed'] === false, 'Revision 3 must stay active');
+
+    // 6g. A pattern that fails counts as a match only on cut text, otherwise it is skipped with one warning
+    $ruleMatches = new ReflectionMethod(Guard::class, 'ruleMatches');
+    $patGuard = new Guard(['service' => 'pattern-php', 'key' => '', 'mode' => 'block', 'register_shutdown' => false, 'bundle_cache_path' => false]);
+    $catastrophic = '/^(a+)+$/';
+    $hardText = str_repeat('a', 40) . '!';
+    ini_set('pcre.backtrack_limit', '1000');
+    assertTrue(preg_match($catastrophic, $hardText) === false, 'Test pattern must hit the run limit');
+    assertTrue($ruleMatches->invoke($patGuard, $catastrophic, $hardText, true) === true, 'A failing pattern on cut text must count as a match');
+    assertTrue($ruleMatches->invoke($patGuard, $catastrophic, $hardText, false) === false, 'A failing pattern on whole text must not match');
+    assertTrue($ruleMatches->invoke($patGuard, $catastrophic, $hardText, false) === false, 'A failing pattern must stay skipped on repeat');
+    ini_restore('pcre.backtrack_limit');
+    $patWarnCount = substr_count((string)@file_get_contents($errorLog), 'a built-in rule pattern failed');
+    assertTrue($patWarnCount === 1, 'A failing pattern must warn exactly once, got ' . $patWarnCount);
+
+    // 6h. Real local server: no redirect followed, one time limit, answer size limit
+    $router = <<<'ROUTER'
+<?php
+$path = (string)parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
+if ($path === '/redir') {
+    header('Location: /ok');
+    http_response_code(302);
+    return true;
+}
+if ($path === '/ok') {
+    echo 'ok';
+    return true;
+}
+if ($path === '/big') {
+    echo str_repeat('x', 200000);
+    return true;
+}
+if ($path === '/slow') {
+    usleep(3000000);
+    echo 'late';
+    return true;
+}
+http_response_code(404);
+return true;
+ROUTER;
+    file_put_contents($tmpDir . '/router.php', $router);
+    $port = random_int(20000, 40000);
+    $serverEnv = array_merge(getenv(), ['PHP_CLI_SERVER_WORKERS' => '4']);
+    $serverProc = proc_open(
+        [PHP_BINARY, '-S', '127.0.0.1:' . $port, '-t', $tmpDir, $tmpDir . '/router.php'],
+        [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+        $serverPipes,
+        null,
+        $serverEnv
+    );
+    assertTrue(is_resource($serverProc), 'Local test server must start');
+    $ready = false;
+    for ($i = 0; $i < 100 && !$ready; $i++) {
+        $probe = @fsockopen('127.0.0.1', $port, $probeErr, $probeStr, 0.2);
+        if ($probe !== false) {
+            fclose($probe);
+            $ready = true;
+        } else {
+            usleep(100000);
+        }
+    }
+    assertTrue($ready, 'Local test server must accept connections');
+    $base = 'http://127.0.0.1:' . $port;
+    $httpCall = new ReflectionMethod(Guard::class, 'httpCall');
+    $streamCall = new ReflectionMethod(Guard::class, 'streamCall');
+    $curlCall = new ReflectionMethod(Guard::class, 'curlCall');
+    $transports = ['stream' => $streamCall];
+    if (function_exists('curl_init')) {
+        $transports['curl'] = $curlCall;
+    }
+    foreach ($transports as $name => $transport) {
+        $ok = $transport->invoke(null, 'GET', $base . '/ok', [], null, 5.0, 1000000);
+        assertTrue($ok['status'] === 200 && $ok['body'] === 'ok', $name . ': a plain answer must arrive');
+        $redir = $transport->invoke(null, 'GET', $base . '/redir', [], null, 5.0, 1000000);
+        assertTrue($redir['status'] === 302, $name . ': a redirect must not be followed, got ' . $redir['status']);
+        $big = $transport->invoke(null, 'GET', $base . '/big', [], null, 5.0, 100000);
+        assertTrue($big['status'] === 0, $name . ': an answer over the limit must fail');
+        $post = $transport->invoke(null, 'POST', $base . '/ok', ['Content-Type' => 'application/json'], '{"a":1}', 5.0, 1000000);
+        assertTrue($post['status'] === 200 && $post['body'] === 'ok', $name . ': a POST must arrive');
+        $viaHttp = $httpCall->invoke($keyless, 'GET', $base . '/ok', [], null, 5.0, 1000000);
+        assertTrue($viaHttp['status'] === 200, 'httpCall must use the same rules');
+    }
+    foreach ($transports as $name => $transport) {
+        $t0 = microtime(true);
+        $slow = $transport->invoke(null, 'GET', $base . '/slow', [], null, 0.5, 1000000);
+        $took = microtime(true) - $t0;
+        assertTrue($slow['status'] === 0, $name . ': a slow answer must fail at the time limit');
+        assertTrue($took < 2.5, $name . ': the time limit must hold, took ' . round($took, 2) . ' seconds');
+    }
+    proc_terminate($serverProc);
+    proc_close($serverProc);
+
+    // 6i. Body read: stops at the limit, in pieces, and the app still gets the whole body
+    $readSnippet = new ReflectionMethod(GuardMiddleware::class, 'readBodySnippet');
+    $bodyText = str_repeat('abcdefgh', 10000);
+    $seekBody = new class($bodyText) {
+        public int $pos = 0;
+        public function __construct(private string $data)
+        {
+        }
+        public function isSeekable(): bool
+        {
+            return true;
+        }
+        public function tell(): int
+        {
+            return $this->pos;
+        }
+        public function seek(int $offset, int $whence = SEEK_SET): void
+        {
+            $this->pos = $offset;
+        }
+        public function eof(): bool
+        {
+            return $this->pos >= strlen($this->data);
+        }
+        public function read(int $length): string
+        {
+            $piece = substr($this->data, $this->pos, $length);
+            $this->pos += strlen($piece);
+            return $piece;
+        }
+    };
+    $snippet = $readSnippet->invoke(null, $seekBody, 16384);
+    assertTrue($snippet === substr($bodyText, 0, 16384), 'Body read must stop at the limit');
+    assertTrue($seekBody->pos === 0, 'Body position must be moved back');
+    assertTrue($seekBody->read(strlen($bodyText)) === $bodyText, 'The app must still get the whole body');
+    $pipeBody = new class($bodyText) {
+        public int $reads = 0;
+        public function __construct(private string $data)
+        {
+        }
+        public function isSeekable(): bool
+        {
+            return false;
+        }
+        public function seek(int $offset, int $whence = SEEK_SET): void
+        {
+        }
+        public function tell(): int
+        {
+            return 0;
+        }
+        public function read(int $length): string
+        {
+            $this->reads++;
+            return substr($this->data, 0, $length);
+        }
+    };
+    assertTrue($readSnippet->invoke(null, $pipeBody, 16384) === '' && $pipeBody->reads === 0, 'A body that cannot seek must not be read');
+
+    ini_restore('error_log');
+    foreach (glob($tmpDir . '/*') ?: [] as $leftover) {
+        unlink($leftover);
+    }
+    rmdir($tmpDir);
+}
+
+echo "Doorgoose Guard PHP tests PASSED\n";

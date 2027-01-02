@@ -9,6 +9,9 @@ var guard = new DoorgooseGuard(new GuardOptions {
     Service = "billing-api",
     Mode = "block", // or "monitor"
     // Reads DOORGOOSE_GUARD_KEY from environment
+    // Signed rule sets need PublicKey, or DOORGOOSE_GUARD_PUBLIC_KEY from the environment.
+    // Without a public key no signed rule set from the server is applied.
+    // WorkspaceId is optional. When it is set, a rule set for another workspace is refused.
 });
 
 app.Use(async (ctx, next) => {
