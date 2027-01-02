@@ -15,7 +15,7 @@ npm install @doorgoose/guard
 Or via GitHub Releases / Packages:
 
 ```bash
-npm install https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.14/doorgoose-guard-0.9.14.tgz
+npm install https://github.com/doorgoose/doorgoose-sdk/releases/download/v0.9.15/doorgoose-guard-0.9.15.tgz
 ```
 
 ## Quickstart (Node / Express)
